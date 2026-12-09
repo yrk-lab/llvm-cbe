@@ -5066,9 +5066,24 @@ void CWriter::visitCallInst(CallInst &I) {
       Out << ')';
     }
     // Check if the argument is expected to be passed by value.
-    if (I.getAttributes().hasAttributeAtIndex(ArgNo + 1, Attribute::ByVal))
-      writeOperandDeref(*AI);
-    else
+    // With opaque pointers the operand is a void*: unless its address is
+    // exposed (an alloca, a global, a byval argument) as the struct the
+    // callee takes, cast it to the struct's pointer before dereferencing
+    // (i386 passes every struct byval, also from a pointer parameter, a
+    // loaded pointer, or a constant of another struct type)
+    if (I.getAttributes().hasAttributeAtIndex(ArgNo + 1, Attribute::ByVal)) {
+      Type *BT = I.getParamByValType(ArgNo);
+      std::optional<Type *> XT = tryGetTypeOfAddressExposedValue(*AI);
+      if (XT && *XT == BT) {
+        writeOperandDeref(*AI);
+      } else {
+        Out << "*((";
+        printTypeName(Out, BT);
+        Out << "*)";
+        writeOperand(*AI);
+        Out << ")";
+      }
+    } else
       writeOperand(*AI, ContextCasted);
     PrintedArg = true;
   }
