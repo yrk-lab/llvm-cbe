@@ -59,6 +59,21 @@ static cl::opt<bool> CBEExplicitPadding(
              "records up to the word, which breaks LLVM-computed offsets)"),
     cl::init(false));
 
+static cl::opt<bool> CBESplitI64(
+    "cbe-split-i64",
+    cl::desc("Give every 64-bit integer result a variable of its own instead "
+             "of inlining it into its use (Plan 9 8c runs out of the 386's "
+             "registers in deep 64-bit expressions)"),
+    cl::init(false));
+
+static cl::opt<bool> CBEFPToIViaI64(
+    "cbe-fptoi-via-i64",
+    cl::desc("Convert floating point to integers of 32 bits or less through "
+             "int64_t: Plan 9 8c folds (int)f used as unsigned into its "
+             "float-to-unsigned conversion, which rounds to nearest and "
+             "gives 0 for negative values; its float-to-vlong truncates"),
+    cl::init(false));
+
 static cl::opt<bool> DeclareLocalsLate(
     "cbe-declare-locals-late",
     cl::desc("C backend: Declare local variables at the point they're first "
@@ -217,6 +232,9 @@ bool CWriter::isInlinableInst(Instruction &I) const {
       isa<CallInst>(I) || isa<PHINode>(I) || isa<LoadInst>(I) ||
       isa<VAArgInst>(I) || isa<InsertElementInst>(I) || isa<InsertValueInst>(I))
     // Don't inline a load across a store or other bad things!
+    return false;
+
+  if (CBESplitI64 && I.getType()->isIntegerTy(64))
     return false;
 
   // Must not be used in inline asm, extractelement, or shufflevector.
@@ -4551,6 +4569,19 @@ void CWriter::visitCastInst(CastInst &I) {
     writeOperand(I.getOperand(0), ContextCasted);
     Out << ", " << GetValueName(&I) << "__BITCAST_TEMPORARY."
         << getFloatBitCastField(I.getType());
+    Out << ')';
+    return;
+  }
+
+  if (CBEFPToIViaI64 &&
+      (I.getOpcode() == Instruction::FPToSI ||
+       I.getOpcode() == Instruction::FPToUI) &&
+      DstTy->isIntegerTy() && DstTy->getIntegerBitWidth() > 1 &&
+      DstTy->getIntegerBitWidth() <= 32) {
+    Out << '(';
+    printCast(I.getOpcode(), SrcTy, DstTy);
+    Out << "(int64_t)";
+    writeOperand(I.getOperand(0), ContextCasted);
     Out << ')';
     return;
   }
