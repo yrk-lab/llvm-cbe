@@ -52,6 +52,28 @@ namespace llvm_cbe {
 
 using namespace llvm;
 
+static cl::opt<bool> CBEExplicitPadding(
+    "cbe-explicit-padding",
+    cl::desc("Emit every struct padding gap as an explicit uint8_t array and "
+             "wrap structs in '#pragma pack on/off' (Plan 9 kencc rounds "
+             "records up to the word, which breaks LLVM-computed offsets)"),
+    cl::init(false));
+
+static cl::opt<bool> CBESplitI64(
+    "cbe-split-i64",
+    cl::desc("Give every 64-bit integer result a variable of its own instead "
+             "of inlining it into its use (Plan 9 8c runs out of the 386's "
+             "registers in deep 64-bit expressions)"),
+    cl::init(false));
+
+static cl::opt<bool> CBEFPToIViaI64(
+    "cbe-fptoi-via-i64",
+    cl::desc("Convert floating point to integers of 32 bits or less through "
+             "int64_t: Plan 9 8c folds (int)f used as unsigned into its "
+             "float-to-unsigned conversion, which rounds to nearest and "
+             "gives 0 for negative values; its float-to-vlong truncates"),
+    cl::init(false));
+
 static cl::opt<bool> DeclareLocalsLate(
     "cbe-declare-locals-late",
     cl::desc("C backend: Declare local variables at the point they're first "
@@ -158,6 +180,14 @@ static bool isEmptyType(Type *Ty) {
 
 bool CWriter::isEmptyType(Type *Ty) const { return llvm_cbe::isEmptyType(Ty); }
 
+/// [0 x T] of a real T: a struct's last member is printed as the flexible
+/// array member "T fieldN[]" (printStructDeclaration).
+static bool isFlexibleArray(Type *Ty) {
+  ArrayType *AT = dyn_cast<ArrayType>(Ty);
+  return AT && AT->getNumElements() == 0 && isEmptyType(AT) &&
+         !isEmptyType(AT->getElementType());
+}
+
 /// Peel off outer array types which have zero elements.
 /// This is useful for pointers types. It isn't reasonable for values.
 Type *CWriter::skipEmptyArrayTypes(Type *Ty) const {
@@ -202,6 +232,9 @@ bool CWriter::isInlinableInst(Instruction &I) const {
       isa<CallInst>(I) || isa<PHINode>(I) || isa<LoadInst>(I) ||
       isa<VAArgInst>(I) || isa<InsertElementInst>(I) || isa<InsertValueInst>(I))
     // Don't inline a load across a store or other bad things!
+    return false;
+
+  if (CBESplitI64 && I.getType()->isIntegerTy(64))
     return false;
 
   // Must not be used in inline asm, extractelement, or shufflevector.
@@ -608,17 +641,52 @@ CWriter::printTypeName(raw_ostream &Out, Type *Ty, bool isSigned,
   }
 }
 
+
+
 raw_ostream &CWriter::printStructDeclaration(raw_ostream &Out,
                                              StructType *STy) {
   if (STy->isPacked())
     Out << "#ifdef _MSC_VER\n#pragma pack(push, 1)\n#endif\n";
+  if (CBEExplicitPadding)
+    Out << "#pragma pack on\n";
   Out << getStructName(STy) << " {\n";
   unsigned Idx = 0;
+  uint64_t PrevEnd = 0;
+  const StructLayout *SL =
+      CBEExplicitPadding ? TD->getStructLayout(STy) : nullptr;
   for (StructType::element_iterator I = STy->element_begin(),
                                     E = STy->element_end();
        I != E; ++I, Idx++) {
     Out << "  ";
     bool empty = isEmptyType(*I);
+    // A trailing zero-length array of a real type is a C flexible array
+    // member, and code takes its address: declare it ("T fieldN[]",
+    // which kencc accepts too).  Zero-length arrays elsewhere stay out
+    // (C has no [0]).
+    ArrayType *ZeroAT = dyn_cast<ArrayType>(*I);
+    bool zeroarray = empty && ZeroAT && ZeroAT->getNumElements() == 0 &&
+                     !isEmptyType(ZeroAT->getElementType()) &&
+                     std::next(I) == E;
+    if (zeroarray) {
+      if (CBEExplicitPadding) {
+        uint64_t Off = SL->getElementOffset(Idx);
+        if (Off > PrevEnd)
+          Out << "uint8_t pad" << utostr(Idx) << "[" << utostr(Off - PrevEnd)
+              << "];\n  ";
+        PrevEnd = Off;
+      }
+      printTypeName(Out, ZeroAT->getElementType(), false)
+          << " field" << utostr(Idx)
+          << "[];\n";
+      continue;
+    }
+    if (CBEExplicitPadding && !empty) {
+      uint64_t Off = SL->getElementOffset(Idx);
+      if (Off > PrevEnd)
+        Out << "uint8_t pad" << utostr(Idx) << "[" << utostr(Off - PrevEnd)
+            << "];\n  ";
+      PrevEnd = Off + TD->getTypeAllocSize(*I);
+    }
     if (empty)
       Out << "/* "; // skip zero-sized types
     printTypeName(Out, *I, false) << " field" << utostr(Idx);
@@ -627,10 +695,15 @@ raw_ostream &CWriter::printStructDeclaration(raw_ostream &Out,
     else
       Out << ";\n";
   }
+  if (CBEExplicitPadding && SL->getSizeInBytes() > PrevEnd)
+    Out << "  uint8_t padtail[" << utostr(SL->getSizeInBytes() - PrevEnd)
+        << "];\n";
   Out << '}';
   if (STy->isPacked())
     Out << " __attribute__ ((packed))";
   Out << ";\n";
+  if (CBEExplicitPadding)
+    Out << "#pragma pack off\n";
   if (STy->isPacked())
     Out << "#ifdef _MSC_VER\n#pragma pack(pop)\n#endif\n";
   return Out;
@@ -895,9 +968,15 @@ raw_ostream &CWriter::printArrayDeclaration(raw_ostream &Out, ArrayType *ATy) {
   cwriter_assert(!isEmptyType(ATy));
   // Arrays are wrapped in structs to allow them to have normal
   // value semantics (avoiding the array "decay").
+  // With -cbe-explicit-padding every record is packed so that kencc does not
+  // round it up to the word: a [4 x i8] wrapper must stay 4 bytes, not 8.
+  if (CBEExplicitPadding)
+    Out << "#pragma pack on\n";
   Out << getArrayName(ATy) << " {\n  ";
   printTypeName(Out, ATy->getElementType());
   Out << " array[" << utostr(ATy->getNumElements()) << "];\n};\n";
+  if (CBEExplicitPadding)
+    Out << "#pragma pack off\n";
   return Out;
 }
 
@@ -1542,12 +1621,35 @@ void CWriter::printConstant(Constant *CPV, enum OperandContext Context) {
       Out << "{ ";
     }
 
+    // With -cbe-explicit-padding the struct declaration has uint8_t padN[]
+    // members between fields; a static initializer must supply a value for
+    // each of them, or (through brace elision) later values shift into the
+    // pad arrays. Mirrors the gap computation in printStructDeclaration.
+    // Trailing padding (padtail) needs nothing: omitted members are zero.
+    const StructLayout *PadSL = CBEExplicitPadding && Context == ContextStatic
+                                    ? TD->getStructLayout(ST)
+                                    : nullptr;
+    uint64_t PadPrevEnd = 0;
+    auto printPadBefore = [&](unsigned i, bool &printed) {
+      if (!PadSL)
+        return;
+      uint64_t Off = PadSL->getElementOffset(i);
+      if (Off > PadPrevEnd) {
+        if (printed)
+          Out << ", ";
+        Out << "{ 0 }";
+        printed = true;
+      }
+      PadPrevEnd = Off + TD->getTypeAllocSize(ST->getElementType(i));
+    };
+
     if (isa<ConstantAggregateZero>(CPV) || isa<UndefValue>(CPV)) {
       bool printed = false;
       for (unsigned i = 0, e = ST->getNumElements(); i != e; ++i) {
         Type *ElTy = ST->getElementType(i);
         if (isEmptyType(ElTy))
           continue;
+        printPadBefore(i, printed);
         if (printed)
           Out << ", ";
         printConstant(Constant::getNullValue(ElTy), Context);
@@ -1560,6 +1662,7 @@ void CWriter::printConstant(Constant *CPV, enum OperandContext Context) {
         Constant *C = cast<Constant>(CPV->getOperand(i));
         if (isEmptyType(C->getType()))
           continue;
+        printPadBefore(i, printed);
         if (printed)
           Out << ", ";
         printConstant(C, Context);
@@ -2551,6 +2654,13 @@ void CWriter::generateHeader(Module &M) {
         Out << "__thread ";
 
       Type *ElTy = I->getValueType();
+      // An array of unknown size declared here ("extern T x[];", an
+      // [0 x T] in the IR) is defined in another unit: declare it as its
+      // first element, which is how its uses here index it.
+      if (auto *AT = dyn_cast<ArrayType>(ElTy))
+        if (I->isDeclaration() && AT->getNumElements() == 0 &&
+            !isEmptyType(AT->getElementType()))
+          ElTy = AT->getElementType();
       unsigned Alignment = I->getAlignment();
       bool IsOveraligned =
           Alignment && Alignment > TD->getABITypeAlign(ElTy).value();
@@ -2598,6 +2708,11 @@ void CWriter::generateHeader(Module &M) {
       case Intrinsic::ssub_sat:
       case Intrinsic::sshl_sat:
       case Intrinsic::ushl_sat:
+      case Intrinsic::fshl:
+      case Intrinsic::fshr:
+      case Intrinsic::is_fpclass:
+      case Intrinsic::load_relative:
+      case Intrinsic::threadlocal_address:
       case Intrinsic::bswap:
       case Intrinsic::ceil:
       case Intrinsic::ctlz:
@@ -3613,6 +3728,23 @@ void CWriter::printModuleTypes(raw_ostream &Out) {
   // printed in the correct order.
   Out << "\n/* Types Declarations */\n";
 
+  // The structs the intrinsics we define return ({ iN, i1 } for the
+  // *_with_overflow helpers) need a definition too: in a module of its
+  // own, nothing else may use them.
+  for (const Function &F : *TheModule)
+    if (F.isIntrinsic())
+      for (auto I = F.getValueType()->subtype_begin();
+           I != F.getValueType()->subtype_end(); ++I)
+        if (isa<StructType>(*I))
+          TypedefDeclTypes.insert(*I);
+  // So do the element types of the arrays of unknown size declared here
+  // as their first element (see the global variable declarations).
+  for (const GlobalVariable &G : TheModule->globals())
+    if (auto *AT = dyn_cast<ArrayType>(G.getValueType()))
+      if (G.isDeclaration() && AT->getNumElements() == 0 &&
+          !isEmptyType(AT->getElementType()))
+        TypedefDeclTypes.insert(AT->getElementType());
+
   // Collect types referenced by structs and global functions, and
   // forward-declare the structs.
   {
@@ -3686,9 +3818,15 @@ void CWriter::printContainedTypes(raw_ostream &Out, Type *Ty,
   // Check to see if we have already printed this struct.
   if (!TypesPrinted.insert(Ty).second)
     return;
-  // Skip empty structs
-  if (isEmptyType(Ty))
+  // Skip empty structs.  A [0 x T] of a real T is a struct's flexible
+  // array member (printStructDeclaration: "T fieldN[]"), which needs T
+  // complete before the struct: print T first.
+  if (isEmptyType(Ty)) {
+    if (ArrayType *AT = dyn_cast<ArrayType>(Ty))
+      if (AT->getNumElements() == 0 && !isEmptyType(AT->getElementType()))
+        printContainedTypes(Out, AT->getElementType(), TypesPrinted);
     return;
+  }
 
   // Print all contained types first.
   for (Type::subtype_iterator I = Ty->subtype_begin(), E = Ty->subtype_end();
@@ -4462,6 +4600,19 @@ void CWriter::visitCastInst(CastInst &I) {
     return;
   }
 
+  if (CBEFPToIViaI64 &&
+      (I.getOpcode() == Instruction::FPToSI ||
+       I.getOpcode() == Instruction::FPToUI) &&
+      DstTy->isIntegerTy() && DstTy->getIntegerBitWidth() > 1 &&
+      DstTy->getIntegerBitWidth() <= 32) {
+    Out << '(';
+    printCast(I.getOpcode(), SrcTy, DstTy);
+    Out << "(int64_t)";
+    writeOperand(I.getOperand(0), ContextCasted);
+    Out << ')';
+    return;
+  }
+
   Out << '(';
   printCast(I.getOpcode(), SrcTy, DstTy);
 
@@ -4532,7 +4683,7 @@ static void printLimitValue(IntegerType &Ty, bool isSigned, bool isMax,
   if (isSigned)
     Out << sprefix << type << (isMax ? "_MAX" : "_MIN");
   else
-    Out << "U" << type << (isMax ? "_MAX" : "0");
+    Out << (isMax ? "U" : "") << (isMax ? type : "0") << (isMax ? "_MAX" : "");
 }
 
 #ifndef NDEBUG
@@ -4566,6 +4717,7 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
   case Intrinsic::sshl_sat:
   case Intrinsic::smin:
   case Intrinsic::smax:
+  case Intrinsic::abs:	// a signed operand: "a < 0" must be able to hold
     isSigned = true;
     break;
   }
@@ -4603,6 +4755,8 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
     case Intrinsic::ctlz:
     case Intrinsic::cttz:
     case Intrinsic::powi:
+    case Intrinsic::is_fpclass:	// (float or double, i32 class mask)
+    case Intrinsic::load_relative:	// (ptr, offset)
       break;
     }
     printTypeName(Out, funT->getParamType(i), isSigned);
@@ -4626,6 +4780,38 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
           Out << ", ";
       }
       Out << ");\n";
+    }
+  } else if (Opcode == Intrinsic::is_fpclass ||
+             Opcode == Intrinsic::threadlocal_address ||
+             Opcode == Intrinsic::load_relative) {
+    // intrinsics on pointers or classifying floats: neither the integer
+    // nor the floating-point group below
+    if (Opcode == Intrinsic::threadlocal_address) {
+      // one thread (thread_local was dropped from the globals): the address itself
+      Out << "  r = a;\n";
+    } else if (Opcode == Intrinsic::load_relative) {
+      // relative lookup tables: a + *(int32_t*)(a + b)
+      Out << "  r = (void*)((char*)a + *(int32_t*)((char*)a + b));\n";
+    } else {
+        // r = whether a's IEEE class is in mask b.  Class bits: 0 signaling
+        // NaN, 1 quiet NaN, 2 -inf, 3 -normal, 4 -subnormal, 5 -0, 6 +0,
+        // 7 +subnormal, 8 +normal, 9 +inf.  From the bits: no <math.h>.
+        cwriter_assert(elemT->isFloatTy() || elemT->isDoubleTy());
+        bool F = elemT->isFloatTy();
+        const char *U = F ? "uint32_t" : "uint64_t";
+        Out << "  union { "; printTypeName(Out, elemT); Out << " f; " << U << " u; } v;\n";
+        Out << "  " << U << " e, m;\n  int neg, c;\n";
+        Out << "  v.f = a;\n";
+        Out << "  neg = (int)(v.u >> " << (F ? 31 : 63) << ");\n";
+        Out << "  e = (v.u >> " << (F ? 23 : 52) << ") & " << (F ? "0xff" : "0x7ff") << ";\n";
+        Out << "  m = v.u & ((((" << U << ")1) << " << (F ? 23 : 52) << ") - 1);\n";
+        Out << "  if (e == " << (F ? "0xff" : "0x7ff") << ")\n";
+        Out << "    c = m == 0 ? (neg ? 2 : 9) : (m >> " << (F ? 22 : 51) << ") & 1 ? 1 : 0;\n";
+        Out << "  else if (e == 0)\n";
+        Out << "    c = m == 0 ? (neg ? 5 : 6) : (neg ? 4 : 7);\n";
+        Out << "  else\n";
+        Out << "    c = neg ? 3 : 8;\n";
+        Out << "  r = (b >> c) & 1;\n";
     }
   } else if (elemIntT) {
     // handle integer ops
@@ -4675,12 +4861,28 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
 
     case Intrinsic::umul_with_overflow:
       cwriter_assert(cast<StructType>(retT)->getElementType(0) == elemT);
-      Out << "  r.field1 = LLVMMul_uov(8 * sizeof(a), &a, &b, &r.field0);\n";
+      // no LLVMMul_uov helper exists: a product overflows if dividing it back fails
+      Out << "  r.field0 = a * b;\n";
+      Out << "  r.field1 = a != 0 && r.field0 / a != b;\n";
       break;
 
     case Intrinsic::smul_with_overflow:
       cwriter_assert(cast<StructType>(retT)->getElementType(0) == elemT);
-      Out << "  r.field1 = LLVMMul_sov(8 * sizeof(a), &a, &b, &r.field0);\n";
+      // in unsigned arithmetic (no signed overflow in C), then check by division;
+      // MIN * -1 is the one case the division test misses
+      Out << "  { ";
+      printTypeName(Out, elemT, true);
+      Out << " p = (";
+      printTypeName(Out, elemT, true);
+      Out << ")((";
+      printTypeName(Out, elemT, false);
+      Out << ")a * (";
+      printTypeName(Out, elemT, false);
+      Out << ")b);\n";
+      Out << "    r.field0 = p;\n";
+      Out << "    r.field1 = a != 0 && (p / a != b || (a == -1 && b == ";
+      printLimitValue(*elemIntT, true, false, Out);
+      Out << ")); }\n";
       break;
     
     case Intrinsic::uadd_sat:
@@ -4764,6 +4966,18 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
       Out << " : r;\n";
       break;
 
+    case Intrinsic::fshl:
+    case Intrinsic::fshr: {
+      cwriter_assert(retT == elemT);
+      cwriter_assert(!isa<VectorType>(retT));
+      cwriter_assert(elemT->getIntegerBitWidth() <= 64);
+      Out << "  unsigned s = (unsigned)(c % " << elemT->getIntegerBitWidth() << ");\n";
+      if (Opcode == Intrinsic::fshl)
+        Out << "  r = s ? (a << s) | (b >> (" << elemT->getIntegerBitWidth() << " - s)) : a;\n";
+      else
+        Out << "  r = s ? (a << (" << elemT->getIntegerBitWidth() << " - s)) | (b >> s) : b;\n";
+      break;
+    }
     case Intrinsic::bswap:
       cwriter_assert(retT == elemT);
       cwriter_assert(!isa<VectorType>(retT));
@@ -4826,7 +5040,8 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
       Out << "  r = a < b ? a : b;\n";
       break;
     case Intrinsic::abs:
-      Out << "  r = a < 0 ? -a : a;\n";
+      // negate in the (unsigned) result type: -MIN is undefined in signed C
+      Out << "  r = a;\n  if (a < 0)\n    r = -r;\n";
       break;
     case Intrinsic::is_constant:
       Out << "  r = 0 /* llvm.is.constant */;\n";
@@ -4937,6 +5152,11 @@ bool CWriter::lowerIntrinsics(Function &F) {
           case Intrinsic::ssub_sat:
           case Intrinsic::ushl_sat:
           case Intrinsic::sshl_sat:
+          case Intrinsic::fshl:
+          case Intrinsic::fshr:
+          case Intrinsic::is_fpclass:
+          case Intrinsic::load_relative:
+          case Intrinsic::threadlocal_address:
           case Intrinsic::bswap:
           case Intrinsic::ceil:
           case Intrinsic::ctlz:
@@ -5296,6 +5516,11 @@ bool CWriter::visitBuiltinCall(CallInst &I, Intrinsic::ID ID) {
   case Intrinsic::usub_with_overflow:
   case Intrinsic::umul_with_overflow:
   case Intrinsic::smul_with_overflow:
+  case Intrinsic::fshl:
+  case Intrinsic::fshr:
+  case Intrinsic::is_fpclass:
+  case Intrinsic::load_relative:
+  case Intrinsic::threadlocal_address:
   case Intrinsic::bswap:
   case Intrinsic::ctlz:
   case Intrinsic::ctpop:
@@ -5532,9 +5757,26 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
 
   Out << '(';
   // Start with operand #2: First operand is the Ptr, and first indexing operand
-  // is special (thus it will print its own `&` if it needs it).
-  for (unsigned OperandIndex = 2; OperandIndex < NumOperands; ++OperandIndex) {
-    Out << "(&";
+  // is special (thus it will print its own `&` if it needs it).  An index
+  // into a [0 x T] (a flexible array member, "T fieldN[]") steps over
+  // T: what came before is a pointer to the array, cast to T* first
+  // ("(&((T*)(&p->fieldN))[i])"; a pointer to T[] cannot be indexed).
+  // The prefixes go outermost first: the last index's first.
+  std::vector<Type *> Into;
+  {
+    Type *T = I.getIndexedType();
+    for (gep_type_iterator J = std::next(I); J != E; ++J) {
+      Into.push_back(T);
+      T = J.getIndexedType();
+    }
+  }
+  for (auto R = Into.rbegin(); R != Into.rend(); ++R) {
+    if (isFlexibleArray(*R)) {
+      Out << "(&((";
+      printTypeName(Out, cast<ArrayType>(*R)->getElementType());
+      Out << "*)";
+    } else
+      Out << "(&";
   }
 
   // The first index of a GEP is special. It does pointer arithmetic without
@@ -5558,8 +5800,15 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
       // Print P rather than (&P)[0]
       Out << '(';
       if (SourceType && SourceType.value() != ExposedType.value()) {
+        // a zero-length array source type ([0 x T], an array of unknown
+        // bound) prints as "void": cast to its element type instead,
+        // and the next index steps over elements
+        Type *ST = SourceType.value();
+        ArrayType *AT = dyn_cast<ArrayType>(ST);
+        if (AT && AT->getNumElements() == 0 && isEmptyType(ST))
+          ST = AT->getElementType();
         Out << "(";
-        printTypeName(Out, SourceType.value());
+        printTypeName(Out, ST);
         Out << "*)";
       }
       Out << '&';
@@ -5573,7 +5822,9 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
       writeOperand(Ptr);
       Out << ")->field" << cast<ConstantInt>(I.getOperand())->getZExtValue()
           << ')';
-      // Eat the struct index
+      // Eat the struct index. What follows indexes into that field's
+      // type: an array field must get ->array[i], not [i].
+      IntoT = I.getIndexedType();
       ++I;
       Out << ')';
     } else {
@@ -5608,6 +5859,10 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
       Out << "->field" << cast<ConstantInt>(Opnd)->getZExtValue();
     } else if (IntoT->isArrayTy() && IntoT->getArrayNumElements() > 0) {
       Out << "->array[";
+      writeOperandWithCast(Opnd, Instruction::GetElementPtr);
+      Out << ']';
+    } else if (isFlexibleArray(IntoT)) {
+      Out << ")[";	// closes the prefix's cast to T*
       writeOperandWithCast(Opnd, Instruction::GetElementPtr);
       Out << ']';
     } else {
