@@ -52,6 +52,13 @@ namespace llvm_cbe {
 
 using namespace llvm;
 
+static cl::opt<bool> CBEExplicitPadding(
+    "cbe-explicit-padding",
+    cl::desc("Emit every struct padding gap as an explicit uint8_t array and "
+             "wrap structs in '#pragma pack on/off' (Plan 9 kencc rounds "
+             "records up to the word, which breaks LLVM-computed offsets)"),
+    cl::init(false));
+
 static cl::opt<bool> DeclareLocalsLate(
     "cbe-declare-locals-late",
     cl::desc("C backend: Declare local variables at the point they're first "
@@ -616,12 +623,19 @@ CWriter::printTypeName(raw_ostream &Out, Type *Ty, bool isSigned,
   }
 }
 
+
+
 raw_ostream &CWriter::printStructDeclaration(raw_ostream &Out,
                                              StructType *STy) {
   if (STy->isPacked())
     Out << "#ifdef _MSC_VER\n#pragma pack(push, 1)\n#endif\n";
+  if (CBEExplicitPadding)
+    Out << "#pragma pack on\n";
   Out << getStructName(STy) << " {\n";
   unsigned Idx = 0;
+  uint64_t PrevEnd = 0;
+  const StructLayout *SL =
+      CBEExplicitPadding ? TD->getStructLayout(STy) : nullptr;
   for (StructType::element_iterator I = STy->element_begin(),
                                     E = STy->element_end();
        I != E; ++I, Idx++) {
@@ -636,10 +650,24 @@ raw_ostream &CWriter::printStructDeclaration(raw_ostream &Out,
                      !isEmptyType(ZeroAT->getElementType()) &&
                      std::next(I) == E;
     if (zeroarray) {
+      if (CBEExplicitPadding) {
+        uint64_t Off = SL->getElementOffset(Idx);
+        if (Off > PrevEnd)
+          Out << "uint8_t pad" << utostr(Idx) << "[" << utostr(Off - PrevEnd)
+              << "];\n  ";
+        PrevEnd = Off;
+      }
       printTypeName(Out, ZeroAT->getElementType(), false)
           << " field" << utostr(Idx)
           << "[];\n";
       continue;
+    }
+    if (CBEExplicitPadding && !empty) {
+      uint64_t Off = SL->getElementOffset(Idx);
+      if (Off > PrevEnd)
+        Out << "uint8_t pad" << utostr(Idx) << "[" << utostr(Off - PrevEnd)
+            << "];\n  ";
+      PrevEnd = Off + TD->getTypeAllocSize(*I);
     }
     if (empty)
       Out << "/* "; // skip zero-sized types
@@ -649,10 +677,15 @@ raw_ostream &CWriter::printStructDeclaration(raw_ostream &Out,
     else
       Out << ";\n";
   }
+  if (CBEExplicitPadding && SL->getSizeInBytes() > PrevEnd)
+    Out << "  uint8_t padtail[" << utostr(SL->getSizeInBytes() - PrevEnd)
+        << "];\n";
   Out << '}';
   if (STy->isPacked())
     Out << " __attribute__ ((packed))";
   Out << ";\n";
+  if (CBEExplicitPadding)
+    Out << "#pragma pack off\n";
   if (STy->isPacked())
     Out << "#ifdef _MSC_VER\n#pragma pack(pop)\n#endif\n";
   return Out;
@@ -917,9 +950,15 @@ raw_ostream &CWriter::printArrayDeclaration(raw_ostream &Out, ArrayType *ATy) {
   cwriter_assert(!isEmptyType(ATy));
   // Arrays are wrapped in structs to allow them to have normal
   // value semantics (avoiding the array "decay").
+  // With -cbe-explicit-padding every record is packed so that kencc does not
+  // round it up to the word: a [4 x i8] wrapper must stay 4 bytes, not 8.
+  if (CBEExplicitPadding)
+    Out << "#pragma pack on\n";
   Out << getArrayName(ATy) << " {\n  ";
   printTypeName(Out, ATy->getElementType());
   Out << " array[" << utostr(ATy->getNumElements()) << "];\n};\n";
+  if (CBEExplicitPadding)
+    Out << "#pragma pack off\n";
   return Out;
 }
 
@@ -1560,12 +1599,35 @@ void CWriter::printConstant(Constant *CPV, enum OperandContext Context) {
       Out << "{ ";
     }
 
+    // With -cbe-explicit-padding the struct declaration has uint8_t padN[]
+    // members between fields; a static initializer must supply a value for
+    // each of them, or (through brace elision) later values shift into the
+    // pad arrays. Mirrors the gap computation in printStructDeclaration.
+    // Trailing padding (padtail) needs nothing: omitted members are zero.
+    const StructLayout *PadSL = CBEExplicitPadding && Context == ContextStatic
+                                    ? TD->getStructLayout(ST)
+                                    : nullptr;
+    uint64_t PadPrevEnd = 0;
+    auto printPadBefore = [&](unsigned i, bool &printed) {
+      if (!PadSL)
+        return;
+      uint64_t Off = PadSL->getElementOffset(i);
+      if (Off > PadPrevEnd) {
+        if (printed)
+          Out << ", ";
+        Out << "{ 0 }";
+        printed = true;
+      }
+      PadPrevEnd = Off + TD->getTypeAllocSize(ST->getElementType(i));
+    };
+
     if (isa<ConstantAggregateZero>(CPV) || isa<UndefValue>(CPV)) {
       bool printed = false;
       for (unsigned i = 0, e = ST->getNumElements(); i != e; ++i) {
         Type *ElTy = ST->getElementType(i);
         if (isEmptyType(ElTy))
           continue;
+        printPadBefore(i, printed);
         if (printed)
           Out << ", ";
         printConstant(Constant::getNullValue(ElTy), Context);
@@ -1578,6 +1640,7 @@ void CWriter::printConstant(Constant *CPV, enum OperandContext Context) {
         Constant *C = cast<Constant>(CPV->getOperand(i));
         if (isEmptyType(C->getType()))
           continue;
+        printPadBefore(i, printed);
         if (printed)
           Out << ", ";
         printConstant(C, Context);
