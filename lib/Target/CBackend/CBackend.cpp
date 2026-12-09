@@ -4246,6 +4246,20 @@ void CWriter::visitBinaryOperator(BinaryOperator &I) {
     // Certain instructions require the operand to be forced to a specific type
     // so we use writeOperandWithCast here instead of writeOperand. Similarly
     // below for operand 1
+    // A shift's type is that of its left operand alone (no usual arithmetic
+    // conversions): a constant printed in its short form ("1" for i64 1)
+    // would shift as an int.  Give it its own type.
+    bool isShift = I.getOpcode() == Instruction::Shl ||
+                   I.getOpcode() == Instruction::LShr ||
+                   I.getOpcode() == Instruction::AShr;
+    if (isShift && isa<ConstantInt>(I.getOperand(0)) &&
+        I.getType()->getPrimitiveSizeInBits() > 32) {
+      Out << "((";
+      printSimpleType(Out, I.getType(), I.getOpcode() == Instruction::AShr);
+      Out << ")";
+      writeOperand(I.getOperand(0), ContextCasted);
+      Out << ")";
+    } else
     writeOperandWithCast(I.getOperand(0), I.getOpcode());
 
     switch (I.getOpcode()) {
