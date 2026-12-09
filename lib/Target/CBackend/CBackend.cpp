@@ -5507,8 +5507,15 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
       // Print P rather than (&P)[0]
       Out << '(';
       if (SourceType && SourceType.value() != ExposedType.value()) {
+        // a zero-length array source type ([0 x T], an array of unknown
+        // bound) prints as "void": cast to its element type instead,
+        // and the next index steps over elements
+        Type *ST = SourceType.value();
+        ArrayType *AT = dyn_cast<ArrayType>(ST);
+        if (AT && AT->getNumElements() == 0 && isEmptyType(ST))
+          ST = AT->getElementType();
         Out << "(";
-        printTypeName(Out, SourceType.value());
+        printTypeName(Out, ST);
         Out << "*)";
       }
       Out << '&';
@@ -5522,7 +5529,9 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
       writeOperand(Ptr);
       Out << ")->field" << cast<ConstantInt>(I.getOperand())->getZExtValue()
           << ')';
-      // Eat the struct index
+      // Eat the struct index. What follows indexes into that field's
+      // type: an array field must get ->array[i], not [i].
+      IntoT = I.getIndexedType();
       ++I;
       Out << ')';
     } else {
