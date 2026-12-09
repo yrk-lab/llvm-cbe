@@ -2594,6 +2594,11 @@ void CWriter::generateHeader(Module &M) {
       case Intrinsic::ssub_sat:
       case Intrinsic::sshl_sat:
       case Intrinsic::ushl_sat:
+      case Intrinsic::fshl:
+      case Intrinsic::fshr:
+      case Intrinsic::is_fpclass:
+      case Intrinsic::load_relative:
+      case Intrinsic::threadlocal_address:
       case Intrinsic::bswap:
       case Intrinsic::ceil:
       case Intrinsic::ctlz:
@@ -4498,7 +4503,7 @@ static void printLimitValue(IntegerType &Ty, bool isSigned, bool isMax,
   if (isSigned)
     Out << sprefix << type << (isMax ? "_MAX" : "_MIN");
   else
-    Out << "U" << type << (isMax ? "_MAX" : "0");
+    Out << (isMax ? "U" : "") << (isMax ? type : "0") << (isMax ? "_MAX" : "");
 }
 
 #ifndef NDEBUG
@@ -4532,6 +4537,7 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
   case Intrinsic::sshl_sat:
   case Intrinsic::smin:
   case Intrinsic::smax:
+  case Intrinsic::abs:	// a signed operand: "a < 0" must be able to hold
     isSigned = true;
     break;
   }
@@ -4569,6 +4575,8 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
     case Intrinsic::ctlz:
     case Intrinsic::cttz:
     case Intrinsic::powi:
+    case Intrinsic::is_fpclass:	// (float or double, i32 class mask)
+    case Intrinsic::load_relative:	// (ptr, offset)
       break;
     }
     printTypeName(Out, funT->getParamType(i), isSigned);
@@ -4592,6 +4600,38 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
           Out << ", ";
       }
       Out << ");\n";
+    }
+  } else if (Opcode == Intrinsic::is_fpclass ||
+             Opcode == Intrinsic::threadlocal_address ||
+             Opcode == Intrinsic::load_relative) {
+    // intrinsics on pointers or classifying floats: neither the integer
+    // nor the floating-point group below
+    if (Opcode == Intrinsic::threadlocal_address) {
+      // one thread (thread_local was dropped from the globals): the address itself
+      Out << "  r = a;\n";
+    } else if (Opcode == Intrinsic::load_relative) {
+      // relative lookup tables: a + *(int32_t*)(a + b)
+      Out << "  r = (void*)((char*)a + *(int32_t*)((char*)a + b));\n";
+    } else {
+        // r = whether a's IEEE class is in mask b.  Class bits: 0 signaling
+        // NaN, 1 quiet NaN, 2 -inf, 3 -normal, 4 -subnormal, 5 -0, 6 +0,
+        // 7 +subnormal, 8 +normal, 9 +inf.  From the bits: no <math.h>.
+        cwriter_assert(elemT->isFloatTy() || elemT->isDoubleTy());
+        bool F = elemT->isFloatTy();
+        const char *U = F ? "uint32_t" : "uint64_t";
+        Out << "  union { "; printTypeName(Out, elemT); Out << " f; " << U << " u; } v;\n";
+        Out << "  " << U << " e, m;\n  int neg, c;\n";
+        Out << "  v.f = a;\n";
+        Out << "  neg = (int)(v.u >> " << (F ? 31 : 63) << ");\n";
+        Out << "  e = (v.u >> " << (F ? 23 : 52) << ") & " << (F ? "0xff" : "0x7ff") << ";\n";
+        Out << "  m = v.u & ((((" << U << ")1) << " << (F ? 23 : 52) << ") - 1);\n";
+        Out << "  if (e == " << (F ? "0xff" : "0x7ff") << ")\n";
+        Out << "    c = m == 0 ? (neg ? 2 : 9) : (m >> " << (F ? 22 : 51) << ") & 1 ? 1 : 0;\n";
+        Out << "  else if (e == 0)\n";
+        Out << "    c = m == 0 ? (neg ? 5 : 6) : (neg ? 4 : 7);\n";
+        Out << "  else\n";
+        Out << "    c = neg ? 3 : 8;\n";
+        Out << "  r = (b >> c) & 1;\n";
     }
   } else if (elemIntT) {
     // handle integer ops
@@ -4641,12 +4681,28 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
 
     case Intrinsic::umul_with_overflow:
       cwriter_assert(cast<StructType>(retT)->getElementType(0) == elemT);
-      Out << "  r.field1 = LLVMMul_uov(8 * sizeof(a), &a, &b, &r.field0);\n";
+      // no LLVMMul_uov helper exists: a product overflows if dividing it back fails
+      Out << "  r.field0 = a * b;\n";
+      Out << "  r.field1 = a != 0 && r.field0 / a != b;\n";
       break;
 
     case Intrinsic::smul_with_overflow:
       cwriter_assert(cast<StructType>(retT)->getElementType(0) == elemT);
-      Out << "  r.field1 = LLVMMul_sov(8 * sizeof(a), &a, &b, &r.field0);\n";
+      // in unsigned arithmetic (no signed overflow in C), then check by division;
+      // MIN * -1 is the one case the division test misses
+      Out << "  { ";
+      printTypeName(Out, elemT, true);
+      Out << " p = (";
+      printTypeName(Out, elemT, true);
+      Out << ")((";
+      printTypeName(Out, elemT, false);
+      Out << ")a * (";
+      printTypeName(Out, elemT, false);
+      Out << ")b);\n";
+      Out << "    r.field0 = p;\n";
+      Out << "    r.field1 = a != 0 && (p / a != b || (a == -1 && b == ";
+      printLimitValue(*elemIntT, true, false, Out);
+      Out << ")); }\n";
       break;
     
     case Intrinsic::uadd_sat:
@@ -4730,6 +4786,18 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
       Out << " : r;\n";
       break;
 
+    case Intrinsic::fshl:
+    case Intrinsic::fshr: {
+      cwriter_assert(retT == elemT);
+      cwriter_assert(!isa<VectorType>(retT));
+      cwriter_assert(elemT->getIntegerBitWidth() <= 64);
+      Out << "  unsigned s = (unsigned)(c % " << elemT->getIntegerBitWidth() << ");\n";
+      if (Opcode == Intrinsic::fshl)
+        Out << "  r = s ? (a << s) | (b >> (" << elemT->getIntegerBitWidth() << " - s)) : a;\n";
+      else
+        Out << "  r = s ? (a << (" << elemT->getIntegerBitWidth() << " - s)) | (b >> s) : b;\n";
+      break;
+    }
     case Intrinsic::bswap:
       cwriter_assert(retT == elemT);
       cwriter_assert(!isa<VectorType>(retT));
@@ -4792,7 +4860,8 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
       Out << "  r = a < b ? a : b;\n";
       break;
     case Intrinsic::abs:
-      Out << "  r = a < 0 ? -a : a;\n";
+      // negate in the (unsigned) result type: -MIN is undefined in signed C
+      Out << "  r = a;\n  if (a < 0)\n    r = -r;\n";
       break;
     case Intrinsic::is_constant:
       Out << "  r = 0 /* llvm.is.constant */;\n";
@@ -4903,6 +4972,11 @@ bool CWriter::lowerIntrinsics(Function &F) {
           case Intrinsic::ssub_sat:
           case Intrinsic::ushl_sat:
           case Intrinsic::sshl_sat:
+          case Intrinsic::fshl:
+          case Intrinsic::fshr:
+          case Intrinsic::is_fpclass:
+          case Intrinsic::load_relative:
+          case Intrinsic::threadlocal_address:
           case Intrinsic::bswap:
           case Intrinsic::ceil:
           case Intrinsic::ctlz:
@@ -5245,6 +5319,11 @@ bool CWriter::visitBuiltinCall(CallInst &I, Intrinsic::ID ID) {
   case Intrinsic::usub_with_overflow:
   case Intrinsic::umul_with_overflow:
   case Intrinsic::smul_with_overflow:
+  case Intrinsic::fshl:
+  case Intrinsic::fshr:
+  case Intrinsic::is_fpclass:
+  case Intrinsic::load_relative:
+  case Intrinsic::threadlocal_address:
   case Intrinsic::bswap:
   case Intrinsic::ctlz:
   case Intrinsic::ctpop:
