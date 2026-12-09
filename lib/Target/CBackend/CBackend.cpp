@@ -158,6 +158,14 @@ static bool isEmptyType(Type *Ty) {
 
 bool CWriter::isEmptyType(Type *Ty) const { return llvm_cbe::isEmptyType(Ty); }
 
+/// [0 x T] of a real T: a struct's last member is printed as the flexible
+/// array member "T fieldN[]" (printStructDeclaration).
+static bool isFlexibleArray(Type *Ty) {
+  ArrayType *AT = dyn_cast<ArrayType>(Ty);
+  return AT && AT->getNumElements() == 0 && isEmptyType(AT) &&
+         !isEmptyType(AT->getElementType());
+}
+
 /// Peel off outer array types which have zero elements.
 /// This is useful for pointers types. It isn't reasonable for values.
 Type *CWriter::skipEmptyArrayTypes(Type *Ty) const {
@@ -619,6 +627,20 @@ raw_ostream &CWriter::printStructDeclaration(raw_ostream &Out,
        I != E; ++I, Idx++) {
     Out << "  ";
     bool empty = isEmptyType(*I);
+    // A trailing zero-length array of a real type is a C flexible array
+    // member, and code takes its address: declare it ("T fieldN[]",
+    // which kencc accepts too).  Zero-length arrays elsewhere stay out
+    // (C has no [0]).
+    ArrayType *ZeroAT = dyn_cast<ArrayType>(*I);
+    bool zeroarray = empty && ZeroAT && ZeroAT->getNumElements() == 0 &&
+                     !isEmptyType(ZeroAT->getElementType()) &&
+                     std::next(I) == E;
+    if (zeroarray) {
+      printTypeName(Out, ZeroAT->getElementType(), false)
+          << " field" << utostr(Idx)
+          << "[];\n";
+      continue;
+    }
     if (empty)
       Out << "/* "; // skip zero-sized types
     printTypeName(Out, *I, false) << " field" << utostr(Idx);
@@ -2547,6 +2569,13 @@ void CWriter::generateHeader(Module &M) {
         Out << "__thread ";
 
       Type *ElTy = I->getValueType();
+      // An array of unknown size declared here ("extern T x[];", an
+      // [0 x T] in the IR) is defined in another unit: declare it as its
+      // first element, which is how its uses here index it.
+      if (auto *AT = dyn_cast<ArrayType>(ElTy))
+        if (I->isDeclaration() && AT->getNumElements() == 0 &&
+            !isEmptyType(AT->getElementType()))
+          ElTy = AT->getElementType();
       unsigned Alignment = I->getAlignment();
       bool IsOveraligned =
           Alignment && Alignment > TD->getABITypeAlign(ElTy).value();
@@ -3607,6 +3636,23 @@ void CWriter::printModuleTypes(raw_ostream &Out) {
   // printed in the correct order.
   Out << "\n/* Types Declarations */\n";
 
+  // The structs the intrinsics we define return ({ iN, i1 } for the
+  // *_with_overflow helpers) need a definition too: in a module of its
+  // own, nothing else may use them.
+  for (const Function &F : *TheModule)
+    if (F.isIntrinsic())
+      for (auto I = F.getValueType()->subtype_begin();
+           I != F.getValueType()->subtype_end(); ++I)
+        if (isa<StructType>(*I))
+          TypedefDeclTypes.insert(*I);
+  // So do the element types of the arrays of unknown size declared here
+  // as their first element (see the global variable declarations).
+  for (const GlobalVariable &G : TheModule->globals())
+    if (auto *AT = dyn_cast<ArrayType>(G.getValueType()))
+      if (G.isDeclaration() && AT->getNumElements() == 0 &&
+          !isEmptyType(AT->getElementType()))
+        TypedefDeclTypes.insert(AT->getElementType());
+
   // Collect types referenced by structs and global functions, and
   // forward-declare the structs.
   {
@@ -3678,9 +3724,15 @@ void CWriter::printContainedTypes(raw_ostream &Out, Type *Ty,
   // Check to see if we have already printed this struct.
   if (!TypesPrinted.insert(Ty).second)
     return;
-  // Skip empty structs
-  if (isEmptyType(Ty))
+  // Skip empty structs.  A [0 x T] of a real T is a struct's flexible
+  // array member (printStructDeclaration: "T fieldN[]"), which needs T
+  // complete before the struct: print T first.
+  if (isEmptyType(Ty)) {
+    if (ArrayType *AT = dyn_cast<ArrayType>(Ty))
+      if (AT->getNumElements() == 0 && !isEmptyType(AT->getElementType()))
+        printContainedTypes(Out, AT->getElementType(), TypesPrinted);
     return;
+  }
 
   // Print all contained types first.
   for (Type::subtype_iterator I = Ty->subtype_begin(), E = Ty->subtype_end();
@@ -5560,9 +5612,26 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
 
   Out << '(';
   // Start with operand #2: First operand is the Ptr, and first indexing operand
-  // is special (thus it will print its own `&` if it needs it).
-  for (unsigned OperandIndex = 2; OperandIndex < NumOperands; ++OperandIndex) {
-    Out << "(&";
+  // is special (thus it will print its own `&` if it needs it).  An index
+  // into a [0 x T] (a flexible array member, "T fieldN[]") steps over
+  // T: what came before is a pointer to the array, cast to T* first
+  // ("(&((T*)(&p->fieldN))[i])"; a pointer to T[] cannot be indexed).
+  // The prefixes go outermost first: the last index's first.
+  std::vector<Type *> Into;
+  {
+    Type *T = I.getIndexedType();
+    for (gep_type_iterator J = std::next(I); J != E; ++J) {
+      Into.push_back(T);
+      T = J.getIndexedType();
+    }
+  }
+  for (auto R = Into.rbegin(); R != Into.rend(); ++R) {
+    if (isFlexibleArray(*R)) {
+      Out << "(&((";
+      printTypeName(Out, cast<ArrayType>(*R)->getElementType());
+      Out << "*)";
+    } else
+      Out << "(&";
   }
 
   // The first index of a GEP is special. It does pointer arithmetic without
@@ -5645,6 +5714,10 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
       Out << "->field" << cast<ConstantInt>(Opnd)->getZExtValue();
     } else if (IntoT->isArrayTy() && IntoT->getArrayNumElements() > 0) {
       Out << "->array[";
+      writeOperandWithCast(Opnd, Instruction::GetElementPtr);
+      Out << ']';
+    } else if (isFlexibleArray(IntoT)) {
+      Out << ")[";	// closes the prefix's cast to T*
       writeOperandWithCast(Opnd, Instruction::GetElementPtr);
       Out << ']';
     } else {
