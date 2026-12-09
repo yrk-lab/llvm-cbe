@@ -2630,7 +2630,11 @@ void CWriter::generateHeader(Module &M) {
           I->getName() == "trunc" || I->getName() == "truncf" ||
           I->getName() == "rint" || I->getName() == "rintf" ||
           I->getName() == "floor" || I->getName() == "floorf" ||
-          I->getName() == "ceil" || I->getName() == "ceilf")) ||
+          I->getName() == "ceil" || I->getName() == "ceilf" ||
+          // pointer parameters: cbe's void* prototype would conflict
+          I->getName() == "modf" || I->getName() == "modff" ||
+          I->getName() == "frexp" || I->getName() == "frexpf" ||
+          I->getName() == "remquo" || I->getName() == "remquof")) ||
         I->getName() == "alloca" || I->getName() == "_alloca" ||
         I->getName() == "_chkstk" || I->getName() == "__chkstk" ||
         I->getName() == "___chkstk_ms")
