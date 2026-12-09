@@ -1176,8 +1176,12 @@ void CWriter::printConstant(Constant *CPV, enum OperandContext Context) {
 
     case Instruction::GetElementPtr:
       Out << "(";
+      // Pass the source element type, as for GEP instructions: a constant
+      // GEP may index a global as another type (a struct at the start of
+      // an array global), and the pointer must then be cast to it.
       printGEPExpression(CE->getOperand(0), CPV->getNumOperands(),
-                         gep_type_begin(CPV), gep_type_end(CPV));
+                         gep_type_begin(CPV), gep_type_end(CPV),
+                         std::optional(cast<GEPOperator>(CPV)->getSourceElementType()));
       Out << ")";
       return;
     case Instruction::Select:
