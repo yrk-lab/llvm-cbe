@@ -2714,8 +2714,11 @@ void CWriter::generateHeader(Module &M) {
 
       Type *ElTy = I->getValueType();
       unsigned Alignment = I->getAliaseeObject()->getAlignment();
+      // Function-type aliases (Itanium C1/D1 -> C2/D2 ctor/dtor aliases) are
+      // unsized: asking DataLayout for their alignment crashes.
       bool IsOveraligned =
-          Alignment && Alignment > TD->getABITypeAlign(ElTy).value();
+          ElTy->isSized() && Alignment &&
+          Alignment > TD->getABITypeAlign(ElTy).value();
       if (IsOveraligned) {
         headerUseAligns();
         Out << "__PREFIXALIGN__(" << Alignment << ") ";
