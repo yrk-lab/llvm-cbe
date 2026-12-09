@@ -3628,6 +3628,8 @@ void CWriter::printModuleTypes(raw_ostream &Out) {
   // Emit them now, before the function that uses them is emitted
   for (auto &F : prototypesToGen) {
     Out << '\n';
+    if (F->hasLocalLinkage())
+      Out << "static "; // must match the later definition's linkage
     printFunctionProto(Out, F, GetValueName(F));
     Out << ";\n";
   }
