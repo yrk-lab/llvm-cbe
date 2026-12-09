@@ -5064,10 +5064,12 @@ void CWriter::visitCallInst(CallInst &I) {
     // emit cast for the first argument to type expected by header prototype
     // the jmp_buf type is an array, so the array-to-pointer decay adds the
     // strange extra *'s
-    if (Name == "sigsetjmp")
+    if (Name == "sigsetjmp" || Name == "siglongjmp")
       Out << "*(sigjmp_buf*)";
-    else if (Name == "setjmp")
+    else if (Name == "setjmp" || Name == "longjmp")
       Out << "*(jmp_buf*)";
+    if (Name == "sigsetjmp" || Name == "setjmp" || Name == "siglongjmp" || Name == "longjmp")
+      headerUseSetjmp();	// jmp_buf and sigjmp_buf are in <setjmp.h>
   }
 
   for (; AI != AE; ++AI, ++ArgNo) {
