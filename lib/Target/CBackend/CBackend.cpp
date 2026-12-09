@@ -4465,6 +4465,13 @@ void CWriter::visitCastInst(CastInst &I) {
   Out << ')';
 }
 
+// freeze stops an undef/poison value from being different values at
+// different uses.  C has no such values: the operand itself will do.
+void CWriter::visitFreezeInst(FreezeInst &I) {
+  CurInstr = &I;
+  writeOperand(I.getOperand(0));
+}
+
 void CWriter::visitSelectInst(SelectInst &I) {
   CurInstr = &I;
 

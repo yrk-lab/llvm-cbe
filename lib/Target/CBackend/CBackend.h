@@ -307,6 +307,7 @@ private:
 
   void visitCastInst(CastInst &I);
   void visitSelectInst(SelectInst &I);
+  void visitFreezeInst(FreezeInst &I);
   void visitCallInst(CallInst &I);
   void visitInlineAsm(CallInst &I);
   bool visitBuiltinCall(CallInst &I, Intrinsic::ID ID);
