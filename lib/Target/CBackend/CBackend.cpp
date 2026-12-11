@@ -3618,10 +3618,17 @@ void CWriter::printModuleTypes(raw_ostream &Out) {
 
   Out << "\n/* Function definitions */\n";
 
-  // Print types used as function pointers.
-  for (auto &I : UnnamedFunctionIDs) {
-    FunctionInfoVariant FIV = I.first;
-    printFunctionDeclaration(Out, FIV, getFunctionName(FIV));
+  // Print types used as function pointers, in the order of their ids:
+  // the map's own order follows pointer values, which differ from run
+  // to run, and the output must not
+  {
+    std::vector<std::pair<unsigned, FunctionInfoVariant>> FPtrs;
+    for (auto &I : UnnamedFunctionIDs)
+      FPtrs.emplace_back(I.second, I.first);
+    std::sort(FPtrs.begin(), FPtrs.end(),
+              [](const auto &A, const auto &B) { return A.first < B.first; });
+    for (auto &I : FPtrs)
+      printFunctionDeclaration(Out, I.second, getFunctionName(I.second));
   }
 
   // We may have collected some intrinsic prototypes to emit.
