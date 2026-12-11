@@ -83,6 +83,15 @@ static cl::opt<bool> CBEPlan9(
              "their suffix"),
     cl::init(false));
 
+static cl::opt<std::string> CBEPlan9Unit(
+    "cbe-plan9-unit",
+    cl::desc("With -cbe-plan9: the unit's name.  Plan 9's compilers have "
+             "no constructor attribute: the static constructors are called "
+             "from __p9_ctors_<name>, or __p9_ctors_<name>_<priority> for "
+             "those with an init_priority, for the program's table; "
+             "without a name, all from __p9_ctors, by priority"),
+    cl::init(""));
+
 static cl::opt<bool> DeclareLocalsLate(
     "cbe-declare-locals-late",
     cl::desc("C backend: Declare local variables at the point they're first "
@@ -2544,6 +2553,42 @@ bool CWriter::doInitialization(Module &M) {
   return false;
 }
 
+// The functions calling the static constructors, by priority, lowest
+// first: clang names those with an init_priority _GLOBAL__I_<priority>
+// (libc++'s iostreams use 100); the others are 65535
+std::string CWriter::plan9CtorCalls() {
+  std::map<unsigned, std::vector<std::string>> ByPrio;
+  std::set<std::string> Seen;
+  for (auto &C : Plan9Ctors) {
+    if (!Seen.insert(C).second)
+      continue;
+    unsigned P = 65535;
+    StringRef N(C);
+    if (N.consume_front("_GLOBAL__I_") && !N.empty() &&
+        N.find_first_not_of("0123456789") == StringRef::npos)
+      N.getAsInteger(10, P);
+    ByPrio[P].push_back(C);
+  }
+  std::string R;
+  if (CBEPlan9Unit.empty()) {
+    R = "\nvoid __p9_ctors(void) {\n";
+    for (auto &P : ByPrio)
+      for (auto &C : P.second)
+        R += "  " + C + "();\n";
+    return R + "}\n";
+  }
+  for (auto &P : ByPrio) {
+    R += "\nvoid __p9_ctors_" + CBEPlan9Unit;
+    if (P.first != 65535)
+      R += "_" + utostr(P.first);
+    R += "(void) {\n";
+    for (auto &C : P.second)
+      R += "  " + C + "();\n";
+    R += "}\n";
+  }
+  return R;
+}
+
 bool CWriter::doFinalization(Module &M) {
   // Output all code to the file
   std::string methods = Out.str();
@@ -2556,6 +2601,8 @@ bool CWriter::doFinalization(Module &M) {
   _Out.clear();
   _OutHeaders.clear();
   FileOut << header << methods;
+  if (CBEPlan9)
+    FileOut << plan9CtorCalls();
 
   // Free memory...
 
@@ -2836,9 +2883,14 @@ void CWriter::generateHeader(Module &M) {
     }
     if (StaticCtors.count(&*I)) {
       headerUseConstructorsDestructors();
-      Out << " __ATTRIBUTE_CTOR__";
+      if (CBEPlan9)
+        Plan9Ctors.push_back(GetValueName(&*I));
+      else
+        Out << " __ATTRIBUTE_CTOR__";
     }
-    if (StaticDtors.count(&*I)) {
+    // Plan 9: static destructors are not run (as the runtime's
+    // __cxa_atexit)
+    if (StaticDtors.count(&*I) && !CBEPlan9) {
       headerUseConstructorsDestructors();
       Out << " __ATTRIBUTE_DTOR__";
     }
