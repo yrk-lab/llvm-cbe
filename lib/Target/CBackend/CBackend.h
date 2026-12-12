@@ -61,6 +61,8 @@ class CWriter : public FunctionPass, public InstVisitor<CWriter> {
   raw_ostream &FileOut;
   // -cbe-plan9: the static constructors, in module order
   std::vector<std::string> Plan9Ctors;
+  // -cbe-plan9-strict-align: the widths of the byte-wise accessors used
+  std::set<unsigned> Plan9Unaligned;
   IntrinsicLowering *IL = nullptr;
   LoopInfo *LI = nullptr;
   const Module *TheModule = nullptr;
@@ -248,6 +250,8 @@ private:
 
   void writeOperandWithCast(Value *Operand, ICmpInst &I);
   bool writeInstructionCast(Instruction &I);
+  unsigned plan9Bytewise(Value *Operand, Type *OperandType, bool IsVolatile,
+                         unsigned Alignment);
   void writeMemoryAccess(Value *Operand, Type *OperandType, bool IsVolatile,
                          unsigned Alignment);
 

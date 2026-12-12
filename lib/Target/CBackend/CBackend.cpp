@@ -77,7 +77,8 @@ static cl::opt<bool> CBEFPToIViaI64(
 static cl::opt<bool> CBEPlan9(
     "cbe-plan9",
     cl::desc("Write Plan 9's dialect of C, for its compilers (6c, 8c, 5c): "
-             "no #if blocks or #includes in the preamble, no GNU "
+             "no #if blocks in the preamble, its headers a fixed list, "
+             "the GNU builtins it uses defined, no GNU "
              "attributes, alignment, visibility or inline keywords, "
              "pointer typedefs for function types, 64-bit literals with "
              "their suffix"),
@@ -92,6 +93,23 @@ static cl::opt<std::string> CBEPlan9Unit(
              "without a name, all from __p9_ctors, by priority"),
     cl::init(""));
 
+static cl::opt<bool> CBEPlan9StrictAlign(
+    "cbe-plan9-strict-align",
+    cl::desc("With -cbe-plan9: a load or store aligned less than the "
+             "compiler's access of its type (2 bytes for 16 bits, 4 for 32 "
+             "and 64: two words) goes a byte at a time, little-endian, "
+             "through p9uld<bits> and p9ust<bits>: 32-bit ARM's Plan 9 "
+             "kernels fault on a misaligned word"),
+    cl::init(false));
+
+static cl::opt<bool> CBEPlan9Switch32(
+    "cbe-plan9-switch32",
+    cl::desc("With -cbe-plan9: a switch on a 64-bit value, its cases all "
+             "32-bit ints, switches on the value as an int where that is "
+             "the value, and otherwise on an int no case has (5c switches "
+             "on 32 bits at most)"),
+    cl::init(false));
+
 static cl::opt<bool> DeclareLocalsLate(
     "cbe-declare-locals-late",
     cl::desc("C backend: Declare local variables at the point they're first "
@@ -100,10 +118,22 @@ static cl::opt<bool> DeclareLocalsLate(
              "Note that "
              "this is not legal in standard C prior to C99."));
 
-// Plan 9's compilers have no #if and their own headers: keep the
-// preamble's lines outside #if..#endif blocks, without #includes
-static std::string plan9Preamble(const std::string &S) {
-  std::string R;
+// Plan 9's compilers have no #if: the preamble's lines outside
+// #if..#endif blocks, without its #includes, after the headers all units
+// take, in a fixed order, and what the GNU builtins and bool become.
+// Accessors is the byte-wise loads and stores, for -cbe-plan9-strict-align
+static std::string plan9Preamble(const std::string &S,
+                                 const std::string &Accessors) {
+  std::string R = "#include <stdint.h>\n"
+                  "#include <limits.h>\n"
+                  "#include <math.h>\n"
+                  "#include <stdarg.h>\n"
+                  "#include <setjmp.h>\n"
+                  "typedef unsigned char bool;\n"
+                  "void abort(void);\n"
+                  "#define __builtin_unreachable() for(;;) abort()\n"
+                  "#define __builtin_trap() abort()\n" +
+                  Accessors;
   int Depth = 0;
   size_t I = 0;
   while (I < S.size()) {
@@ -2595,8 +2625,23 @@ bool CWriter::doFinalization(Module &M) {
   _Out.clear();
   generateHeader(M);
   std::string header = OutHeaders.str();
-  if (CBEPlan9)
-    header = plan9Preamble(header);
+  if (CBEPlan9) {
+    std::string Accessors;
+    for (unsigned N : Plan9Unaligned) {
+      std::string T = "uint" + std::to_string(N) + "_t", Ld, St;
+      for (unsigned K = 0; K < N / 8; K++) {
+        std::string B = "b[" + std::to_string(K) + "]";
+        std::string Sh = std::to_string(8 * K);
+        Ld += (K ? " | (" : "(") + T + ")" + B + "<<" + Sh;
+        St += (K ? " " : "") + B + " = v>>" + Sh + ";";
+      }
+      Accessors += "static " + T + " p9uld" + std::to_string(N) +
+                   "(void *p) { uint8_t *b = p; return " + Ld + "; }\n";
+      Accessors += "static void p9ust" + std::to_string(N) + "(void *p, " +
+                   T + " v) { uint8_t *b = p; " + St + " }\n";
+    }
+    header = plan9Preamble(header, Accessors);
+  }
   header += Out.str();
   _Out.clear();
   _OutHeaders.clear();
@@ -4226,9 +4271,33 @@ void CWriter::visitSwitchInst(SwitchInst &SI) {
     printBranchToBlock(SI.getParent(), SI.getDefaultDest(), 2);
     Out << "\n";
   } else if (NumBits <= 64) { // model as a switch statement
-    Out << "  switch (";
-    writeOperand(Cond);
-    Out << ") {\n  default:\n";
+    // -cbe-plan9-switch32: on an int, the cases' values as 64-bit
+    // signed ones; the value is written three times
+    bool Narrow = CBEPlan9 && CBEPlan9Switch32 && NumBits > 32;
+    std::set<int64_t> Cases;
+    int64_t None = -0x7fffffff; // a literal 5c reads as an int
+    if (Narrow) {
+      for (auto &C : SI.cases()) {
+        int64_t N = (int64_t)C.getCaseValue()->getZExtValue();
+        if (N < INT32_MIN || N > INT32_MAX)
+          report_fatal_error("-cbe-plan9-switch32: switch on a 64-bit "
+                             "value: case " + Twine(N));
+        Cases.insert(N);
+      }
+      while (Cases.count(None))
+        None++;
+      Out << "  switch ((int64_t)(";
+      writeOperand(Cond);
+      Out << ") == (int)(";
+      writeOperand(Cond);
+      Out << ") ? (int)(";
+      writeOperand(Cond);
+      Out << ") : " << None << ") {\n  default:\n";
+    } else {
+      Out << "  switch (";
+      writeOperand(Cond);
+      Out << ") {\n  default:\n";
+    }
     printPHICopiesForSuccessor(SI.getParent(), SI.getDefaultDest(), 2);
     printBranchToBlock(SI.getParent(), SI.getDefaultDest(), 2);
 
@@ -4238,7 +4307,10 @@ void CWriter::visitSwitchInst(SwitchInst &SI) {
       ConstantInt *CaseVal = i->getCaseValue();
       BasicBlock *Succ = i->getCaseSuccessor();
       Out << "  case ";
-      writeOperand(CaseVal);
+      if (Narrow)
+        Out << (int64_t)CaseVal->getZExtValue();
+      else
+        writeOperand(CaseVal);
       Out << ":\n";
       printPHICopiesForSuccessor(SI.getParent(), Succ, 2);
       if (isGotoCodeNecessary(SI.getParent(), Succ))
@@ -5992,6 +6064,30 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
   Out << ')';
 }
 
+// -cbe-plan9-strict-align: the width of the byte-wise accessor for an
+// access aligned less than the compiler's of its type (2 bytes for 16
+// bits, 4 for 32 and 64: two words), noted for the preamble; 0 for one
+// written as usual (writeMemoryAccess)
+unsigned CWriter::plan9Bytewise(Value *Operand, Type *OperandType,
+                                bool IsVolatile, unsigned Alignment) {
+  if (!CBEPlan9 || !CBEPlan9StrictAlign || !Alignment)
+    return 0;
+  if (tryGetTypeOfAddressExposedValue(Operand).has_value() && !IsVolatile)
+    return 0;
+  if (Alignment >= TD->getABITypeAlign(OperandType).value())
+    return 0;
+  unsigned Bits = OperandType->isIntegerTy()
+                      ? cast<IntegerType>(OperandType)->getBitWidth()
+                      : 0;
+  if (IsVolatile || (Bits != 8 && Bits != 16 && Bits != 32 && Bits != 64))
+    report_fatal_error("-cbe-plan9-strict-align: no accessor for an "
+                       "unaligned access");
+  if (Alignment >= std::min(Bits / 8, 4u))
+    return 0;
+  Plan9Unaligned.insert(Bits);
+  return Bits;
+}
+
 void CWriter::writeMemoryAccess(Value *Operand, Type *OperandType,
                                 bool IsVolatile, unsigned Alignment /*bytes*/) {
   auto ActualType = tryGetTypeOfAddressExposedValue(Operand);
@@ -6010,6 +6106,24 @@ void CWriter::writeMemoryAccess(Value *Operand, Type *OperandType,
 
   bool IsUnaligned =
       Alignment && Alignment < TD->getABITypeAlign(OperandType).value();
+
+  // Plan 9's compilers have no packed structures: an under-aligned
+  // access is plain, or the byte-wise accessor's
+  if (IsUnaligned && CBEPlan9) {
+    if (unsigned Bits = plan9Bytewise(Operand, OperandType, IsVolatile,
+                                      Alignment)) {
+      Out << "p9uld" << Bits << "(";
+      writeOperand(Operand);
+      Out << ")";
+      return;
+    }
+    Out << "(*(";
+    printTypeName(Out, OperandType, false);
+    Out << (IsVolatile ? " volatile*)(" : "*)(");
+    writeOperand(Operand);
+    Out << "))";
+    return;
+  }
 
   if (IsUnaligned) {
     headerUseUnalignedLoad();
@@ -6044,9 +6158,20 @@ void CWriter::visitLoadInst(LoadInst &I) {
 void CWriter::visitStoreInst(StoreInst &I) {
   CurInstr = &I;
 
-  writeMemoryAccess(I.getPointerOperand(), I.getOperand(0)->getType(),
-                    I.isVolatile(), I.getAlign().value());
-  Out << " = ";
+  // a byte-wise store (-cbe-plan9-strict-align) is a call of the
+  // accessor: p9ust<bits>(p, v)
+  unsigned Bytes = plan9Bytewise(I.getPointerOperand(),
+                                 I.getOperand(0)->getType(), I.isVolatile(),
+                                 I.getAlign().value());
+  if (Bytes) {
+    Out << "p9ust" << Bytes << "(";
+    writeOperand(I.getPointerOperand());
+    Out << ", ";
+  } else {
+    writeMemoryAccess(I.getPointerOperand(), I.getOperand(0)->getType(),
+                      I.isVolatile(), I.getAlign().value());
+    Out << " = ";
+  }
   Value *Operand = I.getOperand(0);
   unsigned BitMask = 0;
   if (IntegerType *ITy = dyn_cast<IntegerType>(Operand->getType()))
@@ -6059,6 +6184,8 @@ void CWriter::visitStoreInst(StoreInst &I) {
   writeOperand(Operand, BitMask ? ContextNormal : ContextCasted);
   if (BitMask)
     Out << ") & " << BitMask << ")";
+  if (Bytes)
+    Out << ")";
 }
 
 void CWriter::visitFenceInst(FenceInst &I) {
