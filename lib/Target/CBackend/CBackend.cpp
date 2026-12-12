@@ -74,6 +74,24 @@ static cl::opt<bool> CBEFPToIViaI64(
              "gives 0 for negative values; its float-to-vlong truncates"),
     cl::init(false));
 
+static cl::opt<bool> CBEPlan9(
+    "cbe-plan9",
+    cl::desc("Write Plan 9's dialect of C, for its compilers (6c, 8c, 5c): "
+             "no #if blocks or #includes in the preamble, no GNU "
+             "attributes, alignment, visibility or inline keywords, "
+             "pointer typedefs for function types, 64-bit literals with "
+             "their suffix"),
+    cl::init(false));
+
+static cl::opt<std::string> CBEPlan9Unit(
+    "cbe-plan9-unit",
+    cl::desc("With -cbe-plan9: the unit's name.  Plan 9's compilers have "
+             "no constructor attribute: the static constructors are called "
+             "from __p9_ctors_<name>, or __p9_ctors_<name>_<priority> for "
+             "those with an init_priority, for the program's table; "
+             "without a name, all from __p9_ctors, by priority"),
+    cl::init(""));
+
 static cl::opt<bool> DeclareLocalsLate(
     "cbe-declare-locals-late",
     cl::desc("C backend: Declare local variables at the point they're first "
@@ -81,6 +99,31 @@ static cl::opt<bool> DeclareLocalsLate(
              "if possible, rather than always at the start of the function. "
              "Note that "
              "this is not legal in standard C prior to C99."));
+
+// Plan 9's compilers have no #if and their own headers: keep the
+// preamble's lines outside #if..#endif blocks, without #includes
+static std::string plan9Preamble(const std::string &S) {
+  std::string R;
+  int Depth = 0;
+  size_t I = 0;
+  while (I < S.size()) {
+    size_t E = S.find('\n', I);
+    if (E == std::string::npos)
+      E = S.size();
+    StringRef L = StringRef(S).slice(I, E);
+    StringRef T = L.ltrim();
+    bool Directive = T.startswith("#");
+    StringRef D = T.drop_front(Directive).ltrim();
+    if (Directive && D.startswith("if"))
+      Depth++;
+    else if (Directive && D.startswith("endif"))
+      Depth--;
+    else if (Depth == 0 && !(Directive && D.startswith("include")))
+      R += L.str() + "\n";
+    I = E + 1;
+  }
+  return R;
+}
 
 template <typename TReturn, typename TCallInst, typename... TArgs>
 std::enable_if_t<std::is_base_of_v<TCallInst, CallInst>, TReturn>
@@ -518,7 +561,7 @@ static const char *getFCmpImplem(CmpInst::Predicate P) {
 }
 
 static void defineFCmpOp(raw_ostream &Out, CmpInst::Predicate const P) {
-  Out << "static __forceinline int llvm_fcmp_" << getCmpPredicateName(P)
+  Out << (CBEPlan9 ? "static int llvm_fcmp_" : "static __forceinline int llvm_fcmp_") << getCmpPredicateName(P)
       << "(double X, double Y) { ";
   Out << "return " << getFCmpImplem(P) << "; }\n";
 }
@@ -700,7 +743,8 @@ raw_ostream &CWriter::printStructDeclaration(raw_ostream &Out,
         << "];\n";
   Out << '}';
   if (STy->isPacked())
-    Out << " __attribute__ ((packed))";
+    if (!CBEPlan9)
+      Out << " __attribute__ ((packed))";
   Out << ";\n";
   if (CBEExplicitPadding)
     Out << "#pragma pack off\n";
@@ -770,7 +814,7 @@ raw_ostream &CWriter::printFunctionAttributes(raw_ostream &Out,
       }
     }
   }
-  if (!AttrsToPrint.empty()) {
+  if (!AttrsToPrint.empty() && !CBEPlan9) {
     headerUseAttributeList();
     Out << " __ATTRIBUTELIST__((";
     bool DidPrintAttr = false;
@@ -789,7 +833,11 @@ raw_ostream &CWriter::printFunctionDeclaration(raw_ostream &Out,
                                                FunctionInfoVariant FIV,
                                                const std::string_view Name) {
   Out << "typedef ";
-  printFunctionProto(Out, FIV, Name);
+  // Plan 9's compilers take no typedef of a function type: a pointer's
+  if (CBEPlan9)
+    printFunctionProto(Out, FIV, "(*" + std::string(Name) + ")");
+  else
+    printFunctionProto(Out, FIV, Name);
   return Out << ";\n";
 }
 
@@ -849,7 +897,8 @@ raw_ostream &CWriter::printFunctionProto(raw_ostream &Out,
   if (PAL.hasAttributeAtIndex(AttributeList::FunctionIndex,
                               Attribute::NoReturn)) {
     headerUseNoReturn();
-    Out << "__noreturn ";
+    if (!CBEPlan9)
+      Out << "__noreturn ";
   }
 
   bool isStructReturn = false;
@@ -987,9 +1036,10 @@ raw_ostream &CWriter::printVectorDeclaration(raw_ostream &Out,
   Out << getVectorName(VTy) << " {\n  ";
   printTypeName(Out, VTy->getElementType());
   headerUseAligns();
-  Out << " vector[" << utostr(NumberOfElements(VTy))
-      << "];\n} __POSTFIXALIGN__(" << TD->getABITypeAlign(VTy).value()
-      << ");\n";
+  Out << " vector[" << utostr(NumberOfElements(VTy)) << "];\n}";
+  if (!CBEPlan9)
+    Out << " __POSTFIXALIGN__(" << TD->getABITypeAlign(VTy).value() << ")";
+  Out << ";\n";
   return Out;
 }
 
@@ -1431,11 +1481,12 @@ void CWriter::printConstant(Constant *CPV, enum OperandContext Context) {
       Out << (CI->getZExtValue() ? '1' : '0');
     } else if (Context != ContextNormal && Ty->getPrimitiveSizeInBits() <= 64 &&
                ActiveBits < Ty->getPrimitiveSizeInBits()) {
-      if (ActiveBits >= 32)
+      // Plan 9's preprocessor has no ##, for INT64_C: the suffix itself
+      if (ActiveBits >= 32 && !CBEPlan9)
         Out << "INT64_C(";
       Out << CI->getSExtValue(); // most likely a shorter representation
       if (ActiveBits >= 32)
-        Out << ")";
+        Out << (CBEPlan9 ? "ll" : ")");
     } else if (Ty->getPrimitiveSizeInBits() < 32 && Context == ContextNormal) {
       Out << "((";
       printSimpleType(Out, Ty, false) << ')';
@@ -1447,7 +1498,10 @@ void CWriter::printConstant(Constant *CPV, enum OperandContext Context) {
     } else if (Ty->getPrimitiveSizeInBits() <= 32) {
       Out << CI->getZExtValue() << 'u';
     } else if (Ty->getPrimitiveSizeInBits() <= 64) {
-      Out << "UINT64_C(" << CI->getZExtValue() << ")";
+      if (CBEPlan9)
+        Out << CI->getZExtValue() << "ull";
+      else
+        Out << "UINT64_C(" << CI->getZExtValue() << ")";
     } else if (Ty->getPrimitiveSizeInBits() <= 128) {
       headerUseInt128();
       const APInt &V = CI->getValue();
@@ -2499,15 +2553,56 @@ bool CWriter::doInitialization(Module &M) {
   return false;
 }
 
+// The functions calling the static constructors, by priority, lowest
+// first: clang names those with an init_priority _GLOBAL__I_<priority>
+// (libc++'s iostreams use 100); the others are 65535
+std::string CWriter::plan9CtorCalls() {
+  std::map<unsigned, std::vector<std::string>> ByPrio;
+  std::set<std::string> Seen;
+  for (auto &C : Plan9Ctors) {
+    if (!Seen.insert(C).second)
+      continue;
+    unsigned P = 65535;
+    StringRef N(C);
+    if (N.consume_front("_GLOBAL__I_") && !N.empty() &&
+        N.find_first_not_of("0123456789") == StringRef::npos)
+      N.getAsInteger(10, P);
+    ByPrio[P].push_back(C);
+  }
+  std::string R;
+  if (CBEPlan9Unit.empty()) {
+    R = "\nvoid __p9_ctors(void) {\n";
+    for (auto &P : ByPrio)
+      for (auto &C : P.second)
+        R += "  " + C + "();\n";
+    return R + "}\n";
+  }
+  for (auto &P : ByPrio) {
+    R += "\nvoid __p9_ctors_" + CBEPlan9Unit;
+    if (P.first != 65535)
+      R += "_" + utostr(P.first);
+    R += "(void) {\n";
+    for (auto &C : P.second)
+      R += "  " + C + "();\n";
+    R += "}\n";
+  }
+  return R;
+}
+
 bool CWriter::doFinalization(Module &M) {
   // Output all code to the file
   std::string methods = Out.str();
   _Out.clear();
   generateHeader(M);
-  std::string header = OutHeaders.str() + Out.str();
+  std::string header = OutHeaders.str();
+  if (CBEPlan9)
+    header = plan9Preamble(header);
+  header += Out.str();
   _Out.clear();
   _OutHeaders.clear();
   FileOut << header << methods;
+  if (CBEPlan9)
+    FileOut << plan9CtorCalls();
 
   // Free memory...
 
@@ -2666,13 +2761,15 @@ void CWriter::generateHeader(Module &M) {
           Alignment && Alignment > TD->getABITypeAlign(ElTy).value();
       if (IsOveraligned) {
         headerUseAligns();
-        Out << "__PREFIXALIGN__(" << Alignment << ") ";
+        if (!CBEPlan9)
+          Out << "__PREFIXALIGN__(" << Alignment << ") ";
       }
       printTypeNameForAddressableValue(Out, ElTy, false);
       Out << ' ' << GetValueName(&*I);
       if (IsOveraligned) {
         headerUseAligns();
-        Out << " __POSTFIXALIGN__(" << Alignment << ")";
+        if (!CBEPlan9)
+          Out << " __POSTFIXALIGN__(" << Alignment << ")";
       }
 
       if (I->hasExternalWeakLinkage()) {
@@ -2777,7 +2874,8 @@ void CWriter::generateHeader(Module &M) {
     printFunctionAttributes(Out, I->getAttributes());
     if (I->hasWeakLinkage() || I->hasLinkOnceLinkage()) {
       headerUseAttributeWeak();
-      Out << " __ATTRIBUTE_WEAK__";
+      if (!CBEPlan9)
+        Out << " __ATTRIBUTE_WEAK__";
     }
     if (I->hasExternalWeakLinkage()) {
       headerUseExternalWeak();
@@ -2785,21 +2883,28 @@ void CWriter::generateHeader(Module &M) {
     }
     if (StaticCtors.count(&*I)) {
       headerUseConstructorsDestructors();
-      Out << " __ATTRIBUTE_CTOR__";
+      if (CBEPlan9)
+        Plan9Ctors.push_back(GetValueName(&*I));
+      else
+        Out << " __ATTRIBUTE_CTOR__";
     }
-    if (StaticDtors.count(&*I)) {
+    // Plan 9: static destructors are not run (as the runtime's
+    // __cxa_atexit)
+    if (StaticDtors.count(&*I) && !CBEPlan9) {
       headerUseConstructorsDestructors();
       Out << " __ATTRIBUTE_DTOR__";
     }
     if (I->hasHiddenVisibility()) {
       headerUseHidden();
-      Out << " __HIDDEN__";
+      if (!CBEPlan9)
+        Out << " __HIDDEN__";
     }
 
     unsigned Alignment = I->getAlignment();
     if (Alignment != 0) {
       headerUseFunctionAlign();
-      Out << " __FUNCTIONALIGN__(" << Alignment << ") ";
+      if (!CBEPlan9)
+        Out << " __FUNCTIONALIGN__(" << Alignment << ") ";
     }
 
     if (I->hasName() && I->getName()[0] == 1)
@@ -2844,7 +2949,8 @@ void CWriter::generateHeader(Module &M) {
           Alignment > TD->getABITypeAlign(ElTy).value();
       if (IsOveraligned) {
         headerUseAligns();
-        Out << "__PREFIXALIGN__(" << Alignment << ") ";
+        if (!CBEPlan9)
+          Out << "__PREFIXALIGN__(" << Alignment << ") ";
       }
       std::optional<std::string> CastAs{};
       if (ElTy->isFunctionTy()) {
@@ -2860,7 +2966,8 @@ void CWriter::generateHeader(Module &M) {
       Out << " *" << I->getName();
       if (IsOveraligned) {
         headerUseAligns();
-        Out << " __POSTFIXALIGN__(" << Alignment << ")";
+        if (!CBEPlan9)
+          Out << " __POSTFIXALIGN__(" << Alignment << ")";
       }
 
       if (I->hasExternalWeakLinkage()) {
@@ -2894,7 +3001,7 @@ void CWriter::generateHeader(Module &M) {
     //   };
     //   return r;
     // }
-    Out << "static __forceinline ";
+    Out << (CBEPlan9 ? "static " : "static __forceinline ");
     printTypeName(Out, *it, false);
     Out << " llvm_select_";
     printTypeString(Out, *it, false);
@@ -2947,7 +3054,7 @@ void CWriter::generateHeader(Module &M) {
         VectorType::get(Type::getInt1Ty((*it).second->getContext()), l,
                         (*it).second->getElementCount().isScalar());
     bool isSigned = CmpInst::isSigned((*it).first);
-    Out << "static __forceinline ";
+    Out << (CBEPlan9 ? "static " : "static __forceinline ");
     printTypeName(Out, RTy, isSigned);
     const auto Pred = (*it).first;
     if (CmpInst::isFPPredicate(Pred)) {
@@ -3054,7 +3161,7 @@ void CWriter::generateHeader(Module &M) {
       break;
     }
 
-    Out << "static __forceinline ";
+    Out << (CBEPlan9 ? "static " : "static __forceinline ");
     printTypeName(Out, DstTy, DstSigned);
     Out << " llvm_" << Instruction::getOpcodeName(opcode) << "_";
     printTypeString(Out, SrcTy, false);
@@ -3154,7 +3261,7 @@ void CWriter::generateHeader(Module &M) {
     bool isSigned;
     opcodeNeedsCast(opcode, shouldCast, isSigned);
 
-    Out << "static __forceinline ";
+    Out << (CBEPlan9 ? "static " : "static __forceinline ");
     printTypeName(Out, OpTy);
     if (opcode == BinaryNeg) {
       Out << " llvm_neg_";
@@ -3481,7 +3588,7 @@ void CWriter::generateHeader(Module &M) {
     //   };
     //   return r;
     // }
-    Out << "static __forceinline ";
+    Out << (CBEPlan9 ? "static " : "static __forceinline ");
     printTypeName(Out, *it);
     Out << " llvm_ctor_";
     printTypeString(Out, *it, false);
@@ -3584,28 +3691,34 @@ void CWriter::declareOneGlobalVariable(GlobalVariable *I) {
       Alignment && Alignment > TD->getABITypeAlign(ElTy).value();
   if (IsOveraligned) {
     headerUseAligns();
-    Out << "__PREFIXALIGN__(" << Alignment << ") ";
+    if (!CBEPlan9)
+      Out << "__PREFIXALIGN__(" << Alignment << ") ";
   }
   printTypeNameForAddressableValue(Out, ElTy, false);
   Out << ' ' << GetValueName(I);
   if (IsOveraligned) {
     headerUseAligns();
-    Out << " __POSTFIXALIGN__(" << Alignment << ")";
+    if (!CBEPlan9)
+      Out << " __POSTFIXALIGN__(" << Alignment << ")";
   }
 
   if (I->hasLinkOnceLinkage())
-    Out << " __attribute__((common))";
+    if (!CBEPlan9)
+      Out << " __attribute__((common))";
   else if (I->hasWeakLinkage()) {
     headerUseAttributeWeak();
-    Out << " __ATTRIBUTE_WEAK__";
+    if (!CBEPlan9)
+      Out << " __ATTRIBUTE_WEAK__";
   } else if (I->hasCommonLinkage()) {
     headerUseAttributeWeak();
-    Out << " __ATTRIBUTE_WEAK__";
+    if (!CBEPlan9)
+      Out << " __ATTRIBUTE_WEAK__";
   }
 
   if (I->hasHiddenVisibility()) {
     headerUseHidden();
-    Out << " __HIDDEN__";
+    if (!CBEPlan9)
+      Out << " __HIDDEN__";
   }
 
   // If the initializer is not null, emit the initializer.  If it is null,
@@ -3952,13 +4065,15 @@ void CWriter::printFunction(Function &F) {
       Out << "  ";
       if (IsOveraligned) {
         headerUseAligns();
-        Out << "__PREFIXALIGN__(" << Alignment << ") ";
+        if (!CBEPlan9)
+          Out << "__PREFIXALIGN__(" << Alignment << ") ";
       }
       printTypeNameForAddressableValue(Out, AI->getAllocatedType(), false);
       Out << ' ' << GetValueName(AI);
       if (IsOveraligned) {
         headerUseAligns();
-        Out << " __POSTFIXALIGN__(" << Alignment << ")";
+        if (!CBEPlan9)
+          Out << " __POSTFIXALIGN__(" << Alignment << ")";
       }
       Out << ";    /* Address-exposed local */\n";
       PrintedVar = true;
@@ -4747,7 +4862,7 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
   //   <opcode here>
   //   return r;
   // }
-  Out << "static __forceinline ";
+  Out << (CBEPlan9 ? "static " : "static __forceinline ");
   printTypeName(Out, retT);
   Out << " ";
   Out << OpName;
@@ -5277,7 +5392,7 @@ void CWriter::visitCallInst(CallInst &I) {
 
   if (NeedsCast) {
     // Ok, just cast the pointer type.
-    Out << "((" << getFunctionName(&I) << "*)(void*)";
+    Out << "((" << getFunctionName(&I) << (CBEPlan9 ? "" : "*") << ")(void*)";
     writeOperand(Callee, ContextCasted);
     Out << ')';
   } else {

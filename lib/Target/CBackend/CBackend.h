@@ -59,6 +59,8 @@ class CWriter : public FunctionPass, public InstVisitor<CWriter> {
   raw_string_ostream OutHeaders;
   raw_string_ostream Out;
   raw_ostream &FileOut;
+  // -cbe-plan9: the static constructors, in module order
+  std::vector<std::string> Plan9Ctors;
   IntrinsicLowering *IL = nullptr;
   LoopInfo *LI = nullptr;
   const Module *TheModule = nullptr;
@@ -218,6 +220,7 @@ private:
 
   std::string getStructName(StructType *ST);
   std::string getFunctionName(FunctionInfoVariant FIV);
+  std::string plan9CtorCalls();
   std::string getArrayName(ArrayType *AT);
   std::string getVectorName(VectorType *VT);
 
