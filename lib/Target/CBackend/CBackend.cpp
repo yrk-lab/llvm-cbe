@@ -551,7 +551,46 @@ static const std::string getCmpPredicateName(CmpInst::Predicate P) {
   }
 }
 
+// 6c's ==, > and >= are true and its != false if an operand is a NaN: only <
+// and <= are as they should be, and what this makes of them
+static const char *getPlan9FCmpImplem(CmpInst::Predicate P) {
+  switch (P) {
+  case FCmpInst::FCMP_OEQ:
+    return "X <= Y && Y <= X";
+  case FCmpInst::FCMP_OGT:
+    return "Y < X";
+  case FCmpInst::FCMP_OGE:
+    return "Y <= X";
+  case FCmpInst::FCMP_OLT:
+    return "X < Y";
+  case FCmpInst::FCMP_OLE:
+    return "X <= Y";
+  case FCmpInst::FCMP_ONE:
+    return "X < Y || Y < X";
+  case FCmpInst::FCMP_ORD:
+    return "X <= X && Y <= Y";
+  case FCmpInst::FCMP_UNO:
+    return "!(X <= X && Y <= Y)";
+  case FCmpInst::FCMP_UEQ:
+    return "!(X < Y || Y < X)";
+  case FCmpInst::FCMP_UGT:
+    return "!(X <= Y)";
+  case FCmpInst::FCMP_UGE:
+    return "!(X < Y)";
+  case FCmpInst::FCMP_ULT:
+    return "!(Y <= X)";
+  case FCmpInst::FCMP_ULE:
+    return "!(Y < X)";
+  case FCmpInst::FCMP_UNE:
+    return "!(X <= Y && Y <= X)";
+  default:
+    llvm_unreachable("Invalid fcmp predicate!");
+  }
+}
+
 static const char *getFCmpImplem(CmpInst::Predicate P) {
+  if (CBEPlan9 && P != FCmpInst::FCMP_FALSE && P != FCmpInst::FCMP_TRUE)
+    return getPlan9FCmpImplem(P);
   switch (P) {
   case FCmpInst::FCMP_FALSE:
     return "0";
