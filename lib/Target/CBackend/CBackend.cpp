@@ -633,8 +633,9 @@ static const char *getFCmpImplem(CmpInst::Predicate P) {
 }
 
 static void defineFCmpOp(raw_ostream &Out, CmpInst::Predicate const P) {
-  Out << (CBEPlan9 ? "static int llvm_fcmp_" : "static __forceinline int llvm_fcmp_") << getCmpPredicateName(P)
-      << "(double X, double Y) { ";
+  Out << (CBEPlan9 ? "static int llvm_fcmp_"
+                   : "static __forceinline int llvm_fcmp_")
+      << getCmpPredicateName(P) << "(double X, double Y) { ";
   Out << "return " << getFCmpImplem(P) << "; }\n";
 }
 
@@ -752,8 +753,6 @@ CWriter::printTypeName(raw_ostream &Out, Type *Ty, bool isSigned,
   }
 }
 
-
-
 raw_ostream &CWriter::printStructDeclaration(raw_ostream &Out,
                                              StructType *STy) {
   if (STy->isPacked())
@@ -787,8 +786,7 @@ raw_ostream &CWriter::printStructDeclaration(raw_ostream &Out,
         PrevEnd = Off;
       }
       printTypeName(Out, ZeroAT->getElementType(), false)
-          << " field" << utostr(Idx)
-          << "[];\n";
+          << " field" << utostr(Idx) << "[];\n";
       continue;
     }
     if (CBEExplicitPadding && !empty) {
@@ -1376,9 +1374,10 @@ void CWriter::printConstant(Constant *CPV, enum OperandContext Context) {
       // Pass the source element type, as for GEP instructions: a constant
       // GEP may index a global as another type (a struct at the start of
       // an array global), and the pointer must then be cast to it.
-      printGEPExpression(CE->getOperand(0), CPV->getNumOperands(),
-                         gep_type_begin(CPV), gep_type_end(CPV),
-                         std::optional(cast<GEPOperator>(CPV)->getSourceElementType()));
+      printGEPExpression(
+          CE->getOperand(0), CPV->getNumOperands(), gep_type_begin(CPV),
+          gep_type_end(CPV),
+          std::optional(cast<GEPOperator>(CPV)->getSourceElementType()));
       Out << ")";
       return;
     case Instruction::Select:
@@ -2669,8 +2668,8 @@ bool CWriter::doFinalization(Module &M) {
       }
       Accessors += "static " + T + " p9uld" + std::to_string(N) +
                    "(void *p) { uint8_t *b = p; return " + Ld + "; }\n";
-      Accessors += "static void p9ust" + std::to_string(N) + "(void *p, " +
-                   T + " v) { uint8_t *b = p; " + St + " }\n";
+      Accessors += "static void p9ust" + std::to_string(N) + "(void *p, " + T +
+                   " v) { uint8_t *b = p; " + St + " }\n";
     }
     header = plan9Preamble(header, Accessors);
   }
@@ -3788,15 +3787,15 @@ void CWriter::declareOneGlobalVariable(GlobalVariable *I) {
   if (I->hasLinkOnceLinkage())
     if (!CBEPlan9)
       Out << " __attribute__((common))";
-  else if (I->hasWeakLinkage()) {
-    headerUseAttributeWeak();
-    if (!CBEPlan9)
-      Out << " __ATTRIBUTE_WEAK__";
-  } else if (I->hasCommonLinkage()) {
-    headerUseAttributeWeak();
-    if (!CBEPlan9)
-      Out << " __ATTRIBUTE_WEAK__";
-  }
+    else if (I->hasWeakLinkage()) {
+      headerUseAttributeWeak();
+      if (!CBEPlan9)
+        Out << " __ATTRIBUTE_WEAK__";
+    } else if (I->hasCommonLinkage()) {
+      headerUseAttributeWeak();
+      if (!CBEPlan9)
+        Out << " __ATTRIBUTE_WEAK__";
+    }
 
   if (I->hasHiddenVisibility()) {
     headerUseHidden();
@@ -4326,7 +4325,8 @@ void CWriter::visitSwitchInst(SwitchInst &SI) {
         int64_t N = (int64_t)C.getCaseValue()->getZExtValue();
         if (N < INT32_MIN || N > INT32_MAX)
           report_fatal_error("-cbe-plan9-switch32: switch on a 64-bit "
-                             "value: case " + Twine(N));
+                             "value: case " +
+                             Twine(N));
         Cases.insert(N);
       }
       while (Cases.count(None))
@@ -4634,7 +4634,7 @@ void CWriter::visitBinaryOperator(BinaryOperator &I) {
       writeOperand(I.getOperand(0), ContextCasted);
       Out << ")";
     } else
-    writeOperandWithCast(I.getOperand(0), I.getOpcode());
+      writeOperandWithCast(I.getOperand(0), I.getOpcode());
 
     switch (I.getOpcode()) {
     case Instruction::Add:
@@ -4950,7 +4950,7 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
   case Intrinsic::smin:
   case Intrinsic::smax:
   case Intrinsic::scmp:
-  case Intrinsic::abs:	// a signed operand: "a < 0" must be able to hold
+  case Intrinsic::abs: // a signed operand: "a < 0" must be able to hold
     isSigned = true;
     break;
   }
@@ -4988,9 +4988,9 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
     case Intrinsic::ctlz:
     case Intrinsic::cttz:
     case Intrinsic::powi:
-    case Intrinsic::is_fpclass:	// (float or double, i32 class mask)
-    case Intrinsic::load_relative:	// (ptr, offset)
-    case Intrinsic::abs:	// (integer, i1: is its least value poison)
+    case Intrinsic::is_fpclass:    // (float or double, i32 class mask)
+    case Intrinsic::load_relative: // (ptr, offset)
+    case Intrinsic::abs:           // (integer, i1: is its least value poison)
       break;
     }
     printTypeName(Out, funT->getParamType(i), isSigned);
@@ -5021,31 +5021,37 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
     // intrinsics on pointers or classifying floats: neither the integer
     // nor the floating-point group below
     if (Opcode == Intrinsic::threadlocal_address) {
-      // one thread (thread_local was dropped from the globals): the address itself
+      // one thread (thread_local was dropped from the globals): the address
+      // itself
       Out << "  r = a;\n";
     } else if (Opcode == Intrinsic::load_relative) {
       // relative lookup tables: a + *(int32_t*)(a + b)
       Out << "  r = (void*)((char*)a + *(int32_t*)((char*)a + b));\n";
     } else {
-        // r = whether a's IEEE class is in mask b.  Class bits: 0 signaling
-        // NaN, 1 quiet NaN, 2 -inf, 3 -normal, 4 -subnormal, 5 -0, 6 +0,
-        // 7 +subnormal, 8 +normal, 9 +inf.  From the bits: no <math.h>.
-        cwriter_assert(elemT->isFloatTy() || elemT->isDoubleTy());
-        bool F = elemT->isFloatTy();
-        const char *U = F ? "uint32_t" : "uint64_t";
-        Out << "  union { "; printTypeName(Out, elemT); Out << " f; " << U << " u; } v;\n";
-        Out << "  " << U << " e, m;\n  int neg, c;\n";
-        Out << "  v.f = a;\n";
-        Out << "  neg = (int)(v.u >> " << (F ? 31 : 63) << ");\n";
-        Out << "  e = (v.u >> " << (F ? 23 : 52) << ") & " << (F ? "0xff" : "0x7ff") << ";\n";
-        Out << "  m = v.u & ((((" << U << ")1) << " << (F ? 23 : 52) << ") - 1);\n";
-        Out << "  if (e == " << (F ? "0xff" : "0x7ff") << ")\n";
-        Out << "    c = m == 0 ? (neg ? 2 : 9) : (m >> " << (F ? 22 : 51) << ") & 1 ? 1 : 0;\n";
-        Out << "  else if (e == 0)\n";
-        Out << "    c = m == 0 ? (neg ? 5 : 6) : (neg ? 4 : 7);\n";
-        Out << "  else\n";
-        Out << "    c = neg ? 3 : 8;\n";
-        Out << "  r = (b >> c) & 1;\n";
+      // r = whether a's IEEE class is in mask b.  Class bits: 0 signaling
+      // NaN, 1 quiet NaN, 2 -inf, 3 -normal, 4 -subnormal, 5 -0, 6 +0,
+      // 7 +subnormal, 8 +normal, 9 +inf.  From the bits: no <math.h>.
+      cwriter_assert(elemT->isFloatTy() || elemT->isDoubleTy());
+      bool F = elemT->isFloatTy();
+      const char *U = F ? "uint32_t" : "uint64_t";
+      Out << "  union { ";
+      printTypeName(Out, elemT);
+      Out << " f; " << U << " u; } v;\n";
+      Out << "  " << U << " e, m;\n  int neg, c;\n";
+      Out << "  v.f = a;\n";
+      Out << "  neg = (int)(v.u >> " << (F ? 31 : 63) << ");\n";
+      Out << "  e = (v.u >> " << (F ? 23 : 52) << ") & "
+          << (F ? "0xff" : "0x7ff") << ";\n";
+      Out << "  m = v.u & ((((" << U << ")1) << " << (F ? 23 : 52)
+          << ") - 1);\n";
+      Out << "  if (e == " << (F ? "0xff" : "0x7ff") << ")\n";
+      Out << "    c = m == 0 ? (neg ? 2 : 9) : (m >> " << (F ? 22 : 51)
+          << ") & 1 ? 1 : 0;\n";
+      Out << "  else if (e == 0)\n";
+      Out << "    c = m == 0 ? (neg ? 5 : 6) : (neg ? 4 : 7);\n";
+      Out << "  else\n";
+      Out << "    c = neg ? 3 : 8;\n";
+      Out << "  r = (b >> c) & 1;\n";
     }
   } else if (elemIntT) {
     // handle integer ops
@@ -5095,15 +5101,16 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
 
     case Intrinsic::umul_with_overflow:
       cwriter_assert(cast<StructType>(retT)->getElementType(0) == elemT);
-      // no LLVMMul_uov helper exists: a product overflows if dividing it back fails
+      // no LLVMMul_uov helper exists: a product overflows if dividing it back
+      // fails
       Out << "  r.field0 = a * b;\n";
       Out << "  r.field1 = a != 0 && r.field0 / a != b;\n";
       break;
 
     case Intrinsic::smul_with_overflow:
       cwriter_assert(cast<StructType>(retT)->getElementType(0) == elemT);
-      // in unsigned arithmetic (no signed overflow in C), then check by division;
-      // MIN * -1 is the one case the division test misses
+      // in unsigned arithmetic (no signed overflow in C), then check by
+      // division; MIN * -1 is the one case the division test misses
       Out << "  { ";
       printTypeName(Out, elemT, true);
       Out << " p = (";
@@ -5206,11 +5213,14 @@ void CWriter::printIntrinsicDefinition(FunctionType *funT, unsigned Opcode,
       cwriter_assert(retT == elemT);
       cwriter_assert(!isa<VectorType>(retT));
       cwriter_assert(elemT->getIntegerBitWidth() <= 64);
-      Out << "  unsigned s = (unsigned)(c % " << elemT->getIntegerBitWidth() << ");\n";
+      Out << "  unsigned s = (unsigned)(c % " << elemT->getIntegerBitWidth()
+          << ");\n";
       if (Opcode == Intrinsic::fshl)
-        Out << "  r = s ? (a << s) | (b >> (" << elemT->getIntegerBitWidth() << " - s)) : a;\n";
+        Out << "  r = s ? (a << s) | (b >> (" << elemT->getIntegerBitWidth()
+            << " - s)) : a;\n";
       else
-        Out << "  r = s ? (a << (" << elemT->getIntegerBitWidth() << " - s)) | (b >> s) : b;\n";
+        Out << "  r = s ? (a << (" << elemT->getIntegerBitWidth()
+            << " - s)) | (b >> s) : b;\n";
       break;
     }
     case Intrinsic::bswap:
@@ -5548,8 +5558,9 @@ void CWriter::visitCallInst(CallInst &I) {
       Out << "*(sigjmp_buf*)";
     else if (Name == "setjmp" || Name == "longjmp")
       Out << "*(jmp_buf*)";
-    if (Name == "sigsetjmp" || Name == "setjmp" || Name == "siglongjmp" || Name == "longjmp")
-      headerUseSetjmp();	// jmp_buf and sigjmp_buf are in <setjmp.h>
+    if (Name == "sigsetjmp" || Name == "setjmp" || Name == "siglongjmp" ||
+        Name == "longjmp")
+      headerUseSetjmp(); // jmp_buf and sigjmp_buf are in <setjmp.h>
   }
 
   for (; AI != AE; ++AI, ++ArgNo) {
@@ -6115,7 +6126,7 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
       writeOperandWithCast(Opnd, Instruction::GetElementPtr);
       Out << ']';
     } else if (isFlexibleArray(IntoT)) {
-      Out << ")[";	// closes the prefix's cast to T*
+      Out << ")["; // closes the prefix's cast to T*
       writeOperandWithCast(Opnd, Instruction::GetElementPtr);
       Out << ']';
     } else {
@@ -6176,8 +6187,8 @@ void CWriter::writeMemoryAccess(Value *Operand, Type *OperandType,
   // Plan 9's compilers have no packed structures: an under-aligned
   // access is plain, or the byte-wise accessor's
   if (IsUnaligned && CBEPlan9) {
-    if (unsigned Bits = plan9Bytewise(Operand, OperandType, IsVolatile,
-                                      Alignment)) {
+    if (unsigned Bits =
+            plan9Bytewise(Operand, OperandType, IsVolatile, Alignment)) {
       Out << "p9uld" << Bits << "(";
       writeOperand(Operand);
       Out << ")";
@@ -6226,9 +6237,9 @@ void CWriter::visitStoreInst(StoreInst &I) {
 
   // a byte-wise store (-cbe-plan9-strict-align) is a call of the
   // accessor: p9ust<bits>(p, v)
-  unsigned Bytes = plan9Bytewise(I.getPointerOperand(),
-                                 I.getOperand(0)->getType(), I.isVolatile(),
-                                 I.getAlign().value());
+  unsigned Bytes =
+      plan9Bytewise(I.getPointerOperand(), I.getOperand(0)->getType(),
+                    I.isVolatile(), I.getAlign().value());
   if (Bytes) {
     Out << "p9ust" << Bytes << "(";
     writeOperand(I.getPointerOperand());
