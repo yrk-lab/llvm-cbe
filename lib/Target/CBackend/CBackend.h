@@ -44,11 +44,6 @@ namespace llvm_cbe {
 
 using namespace llvm;
 
-class CBEMCAsmInfo : public MCAsmInfo {
-public:
-  CBEMCAsmInfo() { PrivateGlobalPrefix = ""; }
-};
-
 using FunctionInfoVariant = std::variant<const Function *, const CallInst *>;
 
 /// CWriter - This class is the main chunk of code that converts an LLVM
@@ -66,10 +61,6 @@ class CWriter : public FunctionPass, public InstVisitor<CWriter> {
   IntrinsicLowering *IL = nullptr;
   LoopInfo *LI = nullptr;
   const Module *TheModule = nullptr;
-  const MCAsmInfo *TAsm = nullptr;
-  const MCRegisterInfo *MRI = nullptr;
-  const MCObjectFileInfo *MOFI = nullptr;
-  MCContext *TCtx = nullptr;
   const DataLayout *TD = nullptr;
   const Instruction *CurInstr = nullptr;
 
@@ -193,6 +184,7 @@ public:
 
 private:
   void generateHeader(Module &M);
+  void plan9Dupok(GlobalValue &V);
   void declareOneGlobalVariable(GlobalVariable *I);
 
   void forwardDeclareStructs(raw_ostream &Out, Type *Ty,

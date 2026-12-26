@@ -23,7 +23,8 @@ namespace llvm {
 
 class CTargetLowering : public TargetLowering {
 public:
-  explicit CTargetLowering(const TargetMachine &TM) : TargetLowering(TM) {
+  CTargetLowering(const TargetMachine &TM, const TargetSubtargetInfo &STI)
+      : TargetLowering(TM, STI) {
     setMaxAtomicSizeInBitsSupported(0);
   }
 };
@@ -32,26 +33,40 @@ class CTargetSubtargetInfo : public TargetSubtargetInfo {
 public:
   CTargetSubtargetInfo(const TargetMachine &TM, const Triple &TT, StringRef CPU,
                        StringRef TuneCPU, StringRef FS)
-      : TargetSubtargetInfo(TT, CPU, TuneCPU, FS,
+      : TargetSubtargetInfo(TT, CPU, TuneCPU, FS, StringTable(""),
                             ArrayRef<SubtargetFeatureKV>(),
                             ArrayRef<SubtargetSubTypeKV>(), nullptr, nullptr,
-                            nullptr, nullptr, nullptr, nullptr),
-        Lowering(TM) {}
+                            nullptr, nullptr, nullptr, nullptr, nullptr),
+        Lowering(TM, *this) {}
   bool enableAtomicExpand() const override;
+  const TargetRegisterInfo *getRegisterInfo() const override { return nullptr; }
   const TargetLowering *getTargetLowering() const override;
+  void initLibcallLoweringInfo(LibcallLoweringInfo &Info) const override;
+  const FeatureBitset &getInlineIgnoreFeatures() const override {
+    return NoFeatures;
+  }
+  const FeatureBitset &getInlineInverseFeatures() const override {
+    return NoFeatures;
+  }
+  const FeatureBitset &getInlineMustMatchFeatures() const override {
+    return NoFeatures;
+  }
   const CTargetLowering Lowering;
+  const FeatureBitset NoFeatures;
 };
 
-class CTargetMachine : public LLVMTargetMachine {
+class CTargetMachine : public TargetMachine {
 public:
   CTargetMachine(const Target &T, const Triple &TT, StringRef CPU, StringRef FS,
                  const TargetOptions &Options, std::optional<Reloc::Model> RM,
-                 std::optional<CodeModel::Model> CM, CodeGenOpt::Level OL,
+                 std::optional<CodeModel::Model> CM, CodeGenOptLevel OL,
                  bool /*JIT*/)
-      : LLVMTargetMachine(T, "", TT, CPU, FS, Options,
-                          RM.value_or(Reloc::Static),
-                          CM.value_or(CodeModel::Small), OL),
-        SubtargetInfo(*this, TT, CPU, "", FS) {}
+      : TargetMachine(T, "", TT, CPU, FS, Options),
+        SubtargetInfo(*this, TT, CPU, "", FS) {
+    this->RM = RM.value_or(Reloc::Static);
+    this->CMModel = CM.value_or(CodeModel::Small);
+    this->OptLevel = OL;
+  }
 
   /// Add passes to the specified pass manager to get the specified file
   /// emitted.  Typically this will involve several steps of code generation.
@@ -67,6 +82,9 @@ public:
 };
 
 extern Target TheCBackendTarget;
+
+class ModulePass;
+ModulePass *createEmulatedTLSPass();
 
 } // namespace llvm
 

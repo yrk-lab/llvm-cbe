@@ -6,7 +6,7 @@ This LLVM C backend has been resurrected by Julia Computing with various improve
 Installation instructions
 =========================
 
-This version of the LLVM C backend works with LLVM 17, for older versions please check the [tags](https://github.com/JuliaHubOSS/llvm-cbe/tags).
+This version of the LLVM C backend works with LLVM 23, for older versions please check the [tags](https://github.com/JuliaHubOSS/llvm-cbe/tags).
 
 Step 1: Installing LLVM
 =======================
@@ -21,15 +21,15 @@ On macOS, use [pkgsrc](http://pkgsrc.joyent.com/install-on-osx/) and run the fol
 
 On CentOS, install the llvm-devel package:
 ```sh
-    ~# dnf install llvm-devel clang ninja-build
+    ~$ dnf install llvm-devel clang ninja-build
 ```
 
 On Debian and derivatives, install the llvm-dev package via:
 ```sh
-    ~# apt install llvm-dev clang ninja-build
+    ~$ apt install llvm-23-dev clang-23 ninja-build
 ```
 
-Note: this project uses LLVM 17, so make sure that the package manager is installing it and not some other version. At the time of writing, Ubuntu installs version 14.
+Note: this project uses LLVM 23, so make sure that the package manager is installing it and not some other version. At the time of writing, [`Ubuntu 24.04 LTS` installs version 18](https://launchpad.net/ubuntu/noble/+package/llvm-dev).
 
 Or compile LLVM yourself:
 -----------------------------
@@ -39,9 +39,8 @@ The first step is to compile LLVM on your machine
 (this assumes an in-tree build, but out-of-tree will also work):
 
 ```sh
-     ~$ git clone https://github.com/llvm/llvm-project.git
+     ~$ git clone --single-branch --branch llvmorg-23.1.7 --depth 1 https://github.com/llvm/llvm-project.git
      ~$ cd llvm-project
-     llvm-project$ git checkout release/17.x
      llvm-project$ mkdir llvm/build
      llvm-project$ cd llvm/build
      build$ cmake .. -G "Ninja" -DCMAKE_BUILD_TYPE=Debug -DLLVM_PARALLEL_LINK_JOBS=1
@@ -60,14 +59,14 @@ If you built LLVM yourself, put it in the same folder you built LLVM in:
     ~$ cd llvm-project/llvm/projects
     projects$ git clone https://github.com/JuliaHubOSS/llvm-cbe
     projects$ cd ../build
-    build$ cmake -S .. -G "Ninja"
+    build$ cmake .. -G "Ninja"
     build$ ninja llvm-cbe
 ```
 If you used your distribution's package, put it wherever you feel like:
 ```sh
     ~$ git clone https://github.com/JuliaHubOSS/llvm-cbe
     ~$ cd llvm-cbe && mkdir build && cd build
-    build$ cmake -S .. -G "Ninja"
+    build$ cmake .. -G "Ninja"
     build$ ninja llvm-cbe
 ```
 Step 3: Usage Examples
@@ -78,7 +77,7 @@ If llvm-cbe compiles, you should be able to run it with the following commands.
     llvm-cbe$ cd test/selectionsort
     selectionsort$ ls
     main.c
-    selectionsort$ clang-17 -S -emit-llvm -g main.c
+    selectionsort$ clang-23 -S -emit-llvm -g main.c
     selectionsort$ ls
     main.c main.ll
     selectionsort$ ../../build/tools/llvm-cbe/llvm-cbe main.ll
