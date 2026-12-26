@@ -5563,6 +5563,14 @@ void CWriter::visitCallInst(CallInst &I) {
           /*isSigned=*/PAL.hasAttributeAtIndex(ArgNo + 1, Attribute::SExt));
       Out << ')';
     }
+    // A constant for "..." is printed without its type, and an int is less
+    // than a va_arg of 64 bits takes
+    if (ArgNo >= NumDeclaredParams && isa<ConstantInt>(*AI) &&
+        (*AI)->getType()->getIntegerBitWidth() > 32) {
+      Out << '(';
+      printTypeName(Out, (*AI)->getType());
+      Out << ')';
+    }
     // Check if the argument is expected to be passed by value.
     // With opaque pointers the operand is a void*: unless its address is
     // exposed (an alloca, a global, a byval argument) as the struct the
