@@ -184,6 +184,7 @@ public:
 
 private:
   void generateHeader(Module &M);
+  void plan9Dupok(GlobalValue &V);
   void declareOneGlobalVariable(GlobalVariable *I);
 
   void forwardDeclareStructs(raw_ostream &Out, Type *Ty,

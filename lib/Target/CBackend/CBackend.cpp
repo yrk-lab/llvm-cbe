@@ -132,7 +132,13 @@ static std::string plan9Preamble(const std::string &S,
                   "typedef unsigned char bool;\n"
                   "void abort(void);\n"
                   "#define __builtin_unreachable() for(;;) abort()\n"
-                  "#define __builtin_trap() abort()\n" +
+                  "#define __builtin_trap() abort()\n"
+                  "void __atomic_thread_fence(int);\n"
+                  "#define __ATOMIC_RELAXED 0\n"
+                  "#define __ATOMIC_ACQUIRE 2\n"
+                  "#define __ATOMIC_RELEASE 3\n"
+                  "#define __ATOMIC_ACQ_REL 4\n"
+                  "#define __ATOMIC_SEQ_CST 5\n" +
                   Accessors;
   int Depth = 0;
   size_t I = 0;
@@ -2885,11 +2891,13 @@ void CWriter::generateHeader(Module &M) {
     else if (I->hasDLLExportStorageClass())
       Out << "__declspec(dllexport) ";
 
+    if (CBEPlan9 && !I->isDeclaration())
+      plan9Dupok(*I);
     if (I->hasLocalLinkage())
       Out << "static ";
-    if (I->hasExternalWeakLinkage())
+    if (I->hasExternalWeakLinkage() && !CBEPlan9)
       Out << "extern ";
-    if (I->hasLinkOnceLinkage()) {
+    if (I->hasLinkOnceLinkage() && !CBEPlan9) {
       headerUseAttributeWeak();
       Out << "__MSVC_INLINE__ ";
     }
@@ -3689,6 +3697,13 @@ void CWriter::generateHeader(Module &M) {
   FCmpOps.clear();
 }
 
+// Plan 9's compilers have no weak symbols, but #pragma dupok: the linker
+// keeps one definition of a name that several objects define.
+void CWriter::plan9Dupok(GlobalValue &V) {
+  if (V.hasLinkOnceLinkage() || V.hasWeakLinkage() || V.hasCommonLinkage())
+    Out << "#pragma dupok " << GetValueName(&V) << "\n";
+}
+
 void CWriter::declareOneGlobalVariable(GlobalVariable *I) {
   if (I->isDeclaration())
     return;
@@ -3697,6 +3712,8 @@ void CWriter::declareOneGlobalVariable(GlobalVariable *I) {
   if (getGlobalVariableClass(&*I))
     return;
 
+  if (CBEPlan9)
+    plan9Dupok(*I);
   if (I->hasDLLImportStorageClass())
     Out << "__declspec(dllimport) ";
   else if (I->hasDLLExportStorageClass())
