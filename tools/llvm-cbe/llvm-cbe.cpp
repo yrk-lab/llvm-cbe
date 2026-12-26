@@ -284,9 +284,6 @@ static int compileModule(char **argv, LLVMContext &Context) {
 
   TargetOptions Options;
   Options.AllowFPOpFusion = codegen::getFuseFPOps();
-  Options.NoInfsFPMath = codegen::getEnableNoInfsFPMath();
-  Options.NoNaNsFPMath = codegen::getEnableNoNaNsFPMath();
-  Options.NoSignedZerosFPMath = codegen::getEnableNoSignedZerosFPMath();
   Options.NoTrappingFPMath = codegen::getEnableNoTrappingFPMath();
   Options.HonorSignDependentRoundingFPMathOption =
       codegen::getEnableHonorSignDependentRoundingFPMath();

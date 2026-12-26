@@ -33,15 +33,26 @@ class CTargetSubtargetInfo : public TargetSubtargetInfo {
 public:
   CTargetSubtargetInfo(const TargetMachine &TM, const Triple &TT, StringRef CPU,
                        StringRef TuneCPU, StringRef FS)
-      : TargetSubtargetInfo(TT, CPU, TuneCPU, FS, ArrayRef<StringRef>(),
+      : TargetSubtargetInfo(TT, CPU, TuneCPU, FS, StringTable(""),
                             ArrayRef<SubtargetFeatureKV>(),
                             ArrayRef<SubtargetSubTypeKV>(), nullptr, nullptr,
-                            nullptr, nullptr, nullptr, nullptr),
+                            nullptr, nullptr, nullptr, nullptr, nullptr),
         Lowering(TM, *this) {}
   bool enableAtomicExpand() const override;
   const TargetRegisterInfo *getRegisterInfo() const override { return nullptr; }
   const TargetLowering *getTargetLowering() const override;
+  void initLibcallLoweringInfo(LibcallLoweringInfo &Info) const override;
+  const FeatureBitset &getInlineIgnoreFeatures() const override {
+    return NoFeatures;
+  }
+  const FeatureBitset &getInlineInverseFeatures() const override {
+    return NoFeatures;
+  }
+  const FeatureBitset &getInlineMustMatchFeatures() const override {
+    return NoFeatures;
+  }
   const CTargetLowering Lowering;
+  const FeatureBitset NoFeatures;
 };
 
 class CTargetMachine : public TargetMachine {

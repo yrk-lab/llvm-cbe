@@ -44,11 +44,6 @@ namespace llvm_cbe {
 
 using namespace llvm;
 
-class CBEMCAsmInfo : public MCAsmInfo {
-public:
-  CBEMCAsmInfo() { PrivateGlobalPrefix = ""; }
-};
-
 using FunctionInfoVariant = std::variant<const Function *, const CallInst *>;
 
 /// CWriter - This class is the main chunk of code that converts an LLVM
@@ -59,13 +54,13 @@ class CWriter : public FunctionPass, public InstVisitor<CWriter> {
   raw_string_ostream OutHeaders;
   raw_string_ostream Out;
   raw_ostream &FileOut;
+  // -cbe-plan9: the static constructors, in module order
+  std::vector<std::string> Plan9Ctors;
+  // -cbe-plan9-strict-align: the widths of the byte-wise accessors used
+  std::set<unsigned> Plan9Unaligned;
   IntrinsicLowering *IL = nullptr;
   LoopInfo *LI = nullptr;
   const Module *TheModule = nullptr;
-  const MCAsmInfo *TAsm = nullptr;
-  const MCRegisterInfo *MRI = nullptr;
-  const MCObjectFileInfo *MOFI = nullptr;
-  MCContext *TCtx = nullptr;
   const DataLayout *TD = nullptr;
   const Instruction *CurInstr = nullptr;
 
@@ -218,6 +213,7 @@ private:
 
   std::string getStructName(StructType *ST);
   std::string getFunctionName(FunctionInfoVariant FIV);
+  std::string plan9CtorCalls();
   std::string getArrayName(ArrayType *AT);
   std::string getVectorName(VectorType *VT);
 
@@ -245,6 +241,8 @@ private:
 
   void writeOperandWithCast(Value *Operand, ICmpInst &I);
   bool writeInstructionCast(Instruction &I);
+  unsigned plan9Bytewise(Value *Operand, Type *OperandType, bool IsVolatile,
+                         unsigned Alignment);
   void writeMemoryAccess(Value *Operand, Type *OperandType, bool IsVolatile,
                          unsigned Alignment);
 
@@ -307,6 +305,7 @@ private:
 
   void visitCastInst(CastInst &I);
   void visitSelectInst(SelectInst &I);
+  void visitFreezeInst(FreezeInst &I);
   void visitCallInst(CallInst &I);
   void visitInlineAsm(CallInst &I);
   bool visitBuiltinCall(CallInst &I, Intrinsic::ID ID);
