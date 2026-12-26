@@ -32,6 +32,10 @@ bool CTargetMachine::addPassesToEmitFile(PassManagerBase &PM,
   PM.add(new TargetPassConfig(*this, PM));
   PM.add(createGCLoweringPass());
 
+  // Thread-local variables, with -emulated-tls
+  PM.add(createLowerEmuTLSPass());
+  PM.add(createEmulatedTLSPass());
+
   // Remove exception handling with LowerInvokePass. This would be done with
   // TargetPassConfig if TargetPassConfig supported TargetMachines that aren't
   // LLVMTargetMachines.

@@ -285,6 +285,7 @@ static int compileModule(char **argv, LLVMContext &Context) {
   TargetOptions Options;
   Options.AllowFPOpFusion = codegen::getFuseFPOps();
   Options.NoTrappingFPMath = codegen::getEnableNoTrappingFPMath();
+  Options.EmulatedTLS = codegen::getEmulatedTLS();
   Options.HonorSignDependentRoundingFPMathOption =
       codegen::getEnableHonorSignDependentRoundingFPMath();
   if (codegen::getFloatABIForCalls() != FloatABI::Default)

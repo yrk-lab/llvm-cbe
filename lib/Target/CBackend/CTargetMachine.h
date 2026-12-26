@@ -83,6 +83,9 @@ public:
 
 extern Target TheCBackendTarget;
 
+class ModulePass;
+ModulePass *createEmulatedTLSPass();
+
 } // namespace llvm
 
 #endif

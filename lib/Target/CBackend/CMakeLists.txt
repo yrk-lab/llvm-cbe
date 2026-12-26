@@ -5,6 +5,7 @@ add_subdirectory(TargetInfo)
 add_llvm_target(CBackendCodeGen
   CBackend.cpp
   CTargetMachine.cpp
+  EmulatedTLS.cpp
 
   LINK_COMPONENTS
   Analysis
