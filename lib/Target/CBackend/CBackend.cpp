@@ -2734,8 +2734,11 @@ void CWriter::generateHeader(Module &M) {
   OutHeaders << "#include <stdint.h>\n"; // Sized integer support
   if (headerIncMath())
     OutHeaders << "#include <math.h>\n";
-  // Provide a definition for `bool' if not compiling with a C++ compiler.
-  OutHeaders << "#ifndef __cplusplus\ntypedef unsigned char bool;\n#endif\n";
+  // Provide a definition for `bool' if it's not a keyword, as it is in C++
+  // and C23.
+  OutHeaders << "#if !defined(__cplusplus) && (!defined(__STDC_VERSION__) || "
+                "__STDC_VERSION__ <= 201710L)\n"
+                "typedef unsigned char bool;\n#endif\n";
   OutHeaders << "\n";
 
   Out << "\n\n/* Global Declarations */\n";
