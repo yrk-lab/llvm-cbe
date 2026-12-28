@@ -2152,6 +2152,10 @@ void CWriter::writeOperandWithCast(Value *Operand, ICmpInst &Cmp) {
   // Write out the casted operand if we should, otherwise just write the
   // operand.
   if (!shouldCast) {
+    // The C types of two pointers can differ (a global and a GEP).
+    if (Operand->getType()->isPointerTy() &&
+        !isa<ConstantPointerNull>(Operand))
+      Out << "(void*)";
     writeOperand(Operand);
     return;
   }
