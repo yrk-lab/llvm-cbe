@@ -24,6 +24,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/xxhash.h"
 #include "llvm/TargetParser/Host.h"
 
 #include <algorithm>
@@ -370,6 +371,18 @@ bool CWriter::runOnFunction(Function &F) {
   return Modified;
 }
 
+// Compilers have a longest name (Plan 9's, 1499 bytes); clang's for a
+// type or a chain of PHI nodes can be longer.  The end of such a name
+// becomes its hash, the same in every unit.
+static std::string shorten(std::string S) {
+  const size_t Max = 1000;
+  if (S.size() <= Max)
+    return S;
+  std::string Hash = utohexstr(xxh3_64bits(S));
+  S.resize(Max - Hash.size() - 1);
+  return S + "_" + Hash;
+}
+
 static std::string CBEMangle(const std::string &S) {
   std::string Result;
 
@@ -384,7 +397,7 @@ static std::string CBEMangle(const std::string &S) {
     }
   }
 
-  return Result;
+  return shorten(std::move(Result));
 }
 
 raw_ostream &CWriter::printTypeString(raw_ostream &Out, Type *Ty,
@@ -1933,7 +1946,7 @@ std::string CWriter::GetValueName(const Value *Operand) {
       VarName += ch;
   }
 
-  return "llvm_cbe_" + VarName;
+  return "llvm_cbe_" + shorten(std::move(VarName));
 }
 
 /// writeInstComputationInline - Emit the computation for the specified
