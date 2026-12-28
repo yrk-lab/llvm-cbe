@@ -43,6 +43,7 @@ GCCFLAGS = COMMON_CFLAGS + [
     '-Wno-discarded-qualifiers',
     '-Wno-packed-not-aligned',
     '-latomic',
+    '-lm',
 ]
 
 CLANG = 'clang'

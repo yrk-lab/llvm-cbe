@@ -24,6 +24,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/xxhash.h"
 #include "llvm/TargetParser/Host.h"
 
 #include <algorithm>
@@ -370,6 +371,18 @@ bool CWriter::runOnFunction(Function &F) {
   return Modified;
 }
 
+// Compilers have a longest name (Plan 9's, 1499 bytes); clang's for a
+// type or a chain of PHI nodes can be longer.  The end of such a name
+// becomes its hash, the same in every unit.
+static std::string shorten(std::string S) {
+  const size_t Max = 1000;
+  if (S.size() <= Max)
+    return S;
+  std::string Hash = utohexstr(xxh3_64bits(S));
+  S.resize(Max - Hash.size() - 1);
+  return S + "_" + Hash;
+}
+
 static std::string CBEMangle(const std::string &S) {
   std::string Result;
 
@@ -384,7 +397,7 @@ static std::string CBEMangle(const std::string &S) {
     }
   }
 
-  return Result;
+  return shorten(std::move(Result));
 }
 
 raw_ostream &CWriter::printTypeString(raw_ostream &Out, Type *Ty,
@@ -1933,7 +1946,7 @@ std::string CWriter::GetValueName(const Value *Operand) {
       VarName += ch;
   }
 
-  return "llvm_cbe_" + VarName;
+  return "llvm_cbe_" + shorten(std::move(VarName));
 }
 
 /// writeInstComputationInline - Emit the computation for the specified
@@ -2139,6 +2152,9 @@ void CWriter::writeOperandWithCast(Value *Operand, ICmpInst &Cmp) {
   // Write out the casted operand if we should, otherwise just write the
   // operand.
   if (!shouldCast) {
+    // The C types of two pointers can differ (a global and a GEP).
+    if (Operand->getType()->isPointerTy() && !isa<ConstantPointerNull>(Operand))
+      Out << "(void*)";
     writeOperand(Operand);
     return;
   }
@@ -5371,6 +5387,79 @@ void CWriter::printIntrinsicDefinition(Function &F, raw_ostream &Out) {
   printIntrinsicDefinition(funT, Opcode, OpName, Out);
 }
 
+// The maths intrinsics clang makes since LLVM 19 that IntrinsicLowering
+// doesn't know: call the C library's function.
+static const char *libmName(Intrinsic::ID ID) {
+  switch (ID) {
+  case Intrinsic::acos:
+    return "acos";
+  case Intrinsic::asin:
+    return "asin";
+  case Intrinsic::atan:
+    return "atan";
+  case Intrinsic::atan2:
+    return "atan2";
+  case Intrinsic::cosh:
+    return "cosh";
+  case Intrinsic::frexp:
+    return "frexp";
+  case Intrinsic::ldexp:
+    return "ldexp";
+  case Intrinsic::modf:
+    return "modf";
+  case Intrinsic::nearbyint:
+    return "nearbyint";
+  case Intrinsic::sinh:
+    return "sinh";
+  case Intrinsic::tan:
+    return "tan";
+  case Intrinsic::tanh:
+    return "tanh";
+  default:
+    return nullptr;
+  }
+}
+
+static bool lowerToLibm(CallInst *CI) {
+  const char *Name = libmName(CI->getIntrinsicID());
+  if (Name == nullptr)
+    return false;
+  Type *Ty = CI->getArgOperand(0)->getType();
+  if (!Ty->isFloatTy() && !Ty->isDoubleTy())
+    return false;
+  std::string Fn = Name;
+  if (Ty->isFloatTy())
+    Fn += "f";
+
+  BasicBlock::iterator At = CI->getIterator();
+  SmallVector<Value *, 2> Args(CI->args());
+  SmallVector<Type *, 2> Params;
+  // frexp and modf return two values; the function stores the second
+  // where its last argument points.
+  auto *Pair = dyn_cast<StructType>(CI->getType());
+  AllocaInst *Second = nullptr;
+  if (Pair) {
+    Second = new AllocaInst(
+        Pair->getElementType(1), 0, "",
+        CI->getFunction()->getEntryBlock().getFirstInsertionPt());
+    Args.push_back(Second);
+  }
+  for (Value *Arg : Args)
+    Params.push_back(Arg->getType());
+  FunctionCallee Callee = CI->getModule()->getOrInsertFunction(
+      Fn, FunctionType::get(Ty, Params, false));
+  Value *New = CallInst::Create(Callee, Args, "", At);
+  if (Pair) {
+    Value *Load = new LoadInst(Pair->getElementType(1), Second, "", At);
+    New = InsertValueInst::Create(PoisonValue::get(Pair), New, 0, "", At);
+    New = InsertValueInst::Create(New, Load, 1, "", At);
+  }
+  New->takeName(CI);
+  CI->replaceAllUsesWith(New);
+  CI->eraseFromParent();
+  return true;
+}
+
 bool CWriter::lowerIntrinsics(Function &F) {
   bool LoweredAny = false;
 
@@ -5448,7 +5537,8 @@ bool CWriter::lowerIntrinsics(Function &F) {
                                       ? nullptr
                                       : &*std::prev(BasicBlock::iterator(CI));
 
-            IL->LowerIntrinsicCall(CI);
+            if (!lowerToLibm(CI))
+              IL->LowerIntrinsicCall(CI);
             if (Before) { // Move iterator to instruction after call
               I = BasicBlock::iterator(Before);
               ++I;
