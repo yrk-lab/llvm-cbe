@@ -1,5 +1,7 @@
 ; The maths intrinsics that become calls to the C library, modf's two
 ; values among them.
+; llvm_fcmp_* return int and llvm_select_* take bool.
+; msvc_extra_args: /wd4244
 declare double @llvm.atan2.f64(double, double)
 declare { double, double } @llvm.modf.f64(double)
 
